@@ -1,0 +1,7 @@
+httpx>=0.24.0
+python-dotenv>=1.0.0
+py-clob-client>=0.18.0
+py-builder-relayer-client>=0.0.1
+web3>=6.0.0
+eth-abi>=4.0.0
+websockets>=11.0
