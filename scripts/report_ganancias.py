@@ -1,5 +1,5 @@
 """
-Reporta ganancias estimadas de trades en Polymarket (incl. BTC 15m).
+Reporte de ganancias estimadas desde trades CLOB (incl. BTC 15m).
 Ejecutar: python scripts/report_ganancias.py
 """
 
@@ -11,6 +11,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
 
+from src.bot.colores import C
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
@@ -66,9 +67,9 @@ def get_btc_15m_token_ids():
 
 
 def main():
-    print("=" * 60)
-    print("REPORTE DE GANANCIAS (estimado desde trades CLOB)")
-    print("=" * 60)
+    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}  REPORTE DE GANANCIAS (estimado desde trades CLOB){C.X}")
+    print(f"{C.B}{'═' * 55}{C.X}")
 
     client = init_clob_client()
     if not client:
@@ -111,23 +112,25 @@ def main():
     pnl_trades = total_sell_revenue - total_buy_cost
     pnl_btc = btc_sell - btc_buy
 
-    print(f"\nTrades totales: {len(trades)}")
-    print(f"  BUY: {n_buy} | SELL: {n_sell}")
-    print(f"\n--- TODOS LOS MERCADOS ---")
-    print(f"  Coste total (BUY):  ${total_buy_cost:,.2f}")
-    print(f"  Ingresos (SELL):    ${total_sell_revenue:,.2f}")
-    print(f"  P&L trades:         ${pnl_trades:,.2f}")
+    print(f"\n{C.B}Trades totales: {len(trades)}{C.X}")
+    print(f"  {C.G}BUY: {n_buy}{C.X} | {C.R}SELL: {n_sell}{C.X}")
+    print(f"\n{C.B}--- TODOS LOS MERCADOS ---{C.X}")
+    print(f"  Coste total (BUY):  {C.G}${total_buy_cost:,.2f}{C.X}")
+    print(f"  Ingresos (SELL):    {C.R}${total_sell_revenue:,.2f}{C.X}")
+    pnl_color = C.G if pnl_trades >= 0 else C.R
+    print(f"  P&L trades:         {pnl_color}${pnl_trades:,.2f}{C.X}")
     if btc_tokens:
-        print(f"\n--- SOLO BTC 15m (token_ids conocidos) ---")
-        print(f"  Coste BTC 15m:     ${btc_buy:,.2f}")
-        print(f"  Ingresos BTC 15m:  ${btc_sell:,.2f}")
-        print(f"  P&L BTC 15m:       ${pnl_btc:,.2f}")
+        print(f"\n{C.B}--- SOLO BTC 15m (token_ids conocidos) ---{C.X}")
+        print(f"  Coste BTC 15m:     {C.G}${btc_buy:,.2f}{C.X}")
+        print(f"  Ingresos BTC 15m:  {C.R}${btc_sell:,.2f}{C.X}")
+        pnl_btc_color = C.G if pnl_btc >= 0 else C.R
+        print(f"  P&L BTC 15m:       {pnl_btc_color}${pnl_btc:,.2f}{C.X}")
 
-    print("\n" + "=" * 60)
-    print("NOTA: Este P&L es de trades compra/venta en el CLOB.")
-    print("Las REDENCIONES (cobrar $1 por share ganador al resolver)")
-    print("no aparecen aqui. Revisa polymarket.com > Profile para el total.")
-    print("=" * 60)
+    print(f"\n{C.B}{'═' * 55}{C.X}")
+    print(f"{C.Y}NOTA:{C.X} Este P&L es de trades compra/venta en el CLOB.")
+    print("Las REDENCIONES (cobrar $1 por share ganador) no aparecen aquí.")
+    print("Revisa polymarket.com > Profile para el total.")
+    print(f"{C.B}{'═' * 55}{C.X}")
 
 
 if __name__ == "__main__":

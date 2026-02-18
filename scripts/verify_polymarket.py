@@ -10,6 +10,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
 
+from src.bot.colores import C
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
@@ -35,15 +36,15 @@ def init_clob_client():
 
 
 def main():
-    print("=" * 60)
-    print("VERIFICACIÓN POLYMARKET")
-    print("=" * 60)
+    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}  VERIFICACIÓN POLYMARKET{C.X}")
+    print(f"{C.B}{'═' * 55}{C.X}")
 
     client = init_clob_client()
     if not client:
         sys.exit(1)
 
-    print("\n1. Conexión API: OK (credenciales derivadas)")
+    print(f"\n{C.G}1. Conexión API: OK{C.X} (credenciales derivadas)")
 
     # Órdenes
     try:
@@ -52,7 +53,7 @@ def main():
         matched = [o for o in orders if o.get("status") == "MATCHED"]
         other = [o for o in orders if o.get("status") not in ("LIVE", "MATCHED")]
 
-        print(f"\n2. ÓRDENES (API get_orders):")
+        print(f"\n{C.B}2. ÓRDENES (API get_orders):{C.X}")
         print(f"   Total: {len(orders)}")
         print(f"   LIVE (en libro, esperando fill): {len(live)}")
         print(f"   MATCHED (ejecutadas): {len(matched)}")
@@ -69,7 +70,7 @@ def main():
     # Trades (órdenes ejecutadas = movimiento real)
     try:
         trades = client.get_trades()
-        print(f"\n3. TRADES (órdenes ejecutadas = movimiento real):")
+        print(f"\n{C.B}3. TRADES (órdenes ejecutadas = movimiento real):{C.X}")
         print(f"   Total trades: {len(trades)}")
         if trades:
             print("   Últimos 5:")
@@ -96,14 +97,14 @@ def main():
                 bal = client.get_balance_allowance(
                     BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL, token_id=tokens[0], signature_type=0)
                 )
-                print(f"\n4. BALANCE (ejemplo token BTC 15m):")
+                print(f"\n{C.B}4. BALANCE (ejemplo token BTC 15m):{C.X}")
                 print(f"   balance={bal.get('balance','0')} (raw) = {int(bal.get('balance','0'))/1e6:.2f} shares")
     except Exception as e:
         print(f"\n4. BALANCE: ERROR - {e}")
 
-    print("\n" + "=" * 60)
-    print("IMPORTANTE: ¿Por qué no ves movimiento en MetaMask?")
-    print("=" * 60)
+    print(f"\n{C.B}{'═' * 55}{C.X}")
+    print(f"{C.Y}IMPORTANTE:{C.X} ¿Por qué no ves movimiento en MetaMask?")
+    print(f"{C.B}{'═' * 55}{C.X}")
     print("""
 - Las ORDENES se colocan OFF-CHAIN (no generan tx en MetaMask).
 - MetaMask solo muestra movimiento cuando:
