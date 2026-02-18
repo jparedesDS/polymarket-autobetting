@@ -215,20 +215,27 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
 
     try:
         book = client.get_order_book(token_id)
+        if shares < 0.5:
+            log.warning(" %s[VENTA]%s %s — shares insuficientes (%.4f)", C.R, C.X, side_label, shares)
+            return None
         if not book.bids:
             SESSION_STATS["errors"].append({"type": "sell_no_bids", "side": side_label})
             log.warning(" %s[VENTA]%s %s — sin bids donde vender", C.R, C.X, side_label)
             return None
         best_bid = float(book.bids[0].price)
+        if best_bid <= 0:
+            log.warning(" %s[VENTA]%s %s — bid inválido (%.4f)", C.R, C.X, side_label, best_bid)
+            return None
         pnl_est = (best_bid - PRICE) * shares
         log.info(" %s[VENTA]%s %s %.0f @ %.2f (mejor bid)", C.R, C.X, side_label, shares, best_bid)
         log.info(" %s  └─ Precio recibido: $%.2f/unidad | Ingreso: $%.2f | Est. PnL: $%.2f%s",
                  C.M, best_bid, best_bid * shares, pnl_est, C.X)
 
+        size_int = max(1, int(round(shares)))
         order_args = OrderArgs(
             token_id=token_id,
             price=best_bid,
-            size=round(shares, 1),
+            size=float(size_int),
             side=SELL,
             expiration=int(time.time()) + 300,
         )
@@ -243,8 +250,14 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             SESSION_STATS["errors"].append({"type": "sell_no_order_id", "side": side_label})
             log.warning(" %s[VENTA]%s %s — sin order ID", C.R, C.X, side_label)
     except Exception as e:
-        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": str(e)})
-        log.error(" %s[VENTA FALLIDA]%s %s — %s", C.R, C.X, side_label, e)
+        err_full = (
+            getattr(e, "error_message", None)
+            or getattr(e, "message", None)
+            or (e.args[0] if e.args else None)
+            or str(e)
+        )
+        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": str(err_full)[:300]})
+        log.error(" %s[VENTA FALLIDA]%s %s — %s", C.R, C.X, side_label, err_full)
     return None
 
 
@@ -290,14 +303,14 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
             continue
 
         bail = False
-        if dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal > 0:
+        if dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
             SESSION_STATS["bail_outs"] += 1
             log.info(" %s[BAIL-OUT]%s DN ask=%.2f > %.2f, DN sin fill. Vendiendo UP %.0f shares (ts=%d)",
                      C.M, C.X, dn_ask, BAIL_PRICE, up_bal, ts)
             cancel_market_orders(client, {up_token, dn_token})
             sell_at_bid(client, up_token, up_bal, "UP")
             bail = True
-        elif up_ask > BAIL_PRICE and up_bal == 0 and dn_bal > 0:
+        elif up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
             SESSION_STATS["bail_outs"] += 1
             log.info(" %s[BAIL-OUT]%s UP ask=%.2f > %.2f, UP sin fill. Vendiendo DN %.0f shares (ts=%d)",
                      C.M, C.X, up_ask, BAIL_PRICE, dn_bal, ts)
