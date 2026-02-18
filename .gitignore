@@ -1,0 +1,8 @@
+.env
+venv/
+logs/
+polymarket-autobetting-15min/
+__pycache__/
+*.pyc
+.idea/
+.vscode/
