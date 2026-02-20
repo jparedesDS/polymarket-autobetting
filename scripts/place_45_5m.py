@@ -400,7 +400,7 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
 
 
 def _simple_error(e: Exception, max_len: int = 60) -> str:
-    """Mensaje de error accionable para órdenes (400 allowance/balance, 429, etc.)."""
+    """Mensaje de error accionable para órdenes (400 allowance/balance, 429, red, etc.)."""
     code = getattr(e, "status_code", None)
     raw  = getattr(e, "error_message", None)
     if raw is not None and isinstance(raw, dict):
@@ -411,7 +411,10 @@ def _simple_error(e: Exception, max_len: int = 60) -> str:
     if msg:
         msg = msg.split("\n")[0].strip().replace("\r", "")[:80]
     full = (msg + " " + str(e)).lower()
-    if code == 400:
+    # Error de red / timeout (PolyApiException status_code=None + "Request exc...")
+    if code is None and ("request exc" in full or "connection" in full or "timeout" in full or "network" in full):
+        return "error de red — reintentar en próximo ciclo (comprueba conexión y allowance CLOB)"
+    if code == 400 or (code is None and "400" in str(e)):
         if "allowance" in full:
             return "400: insufficient allowance — approve USDC.e on Polymarket (Settings → Approve)"
         if "balance" in full or "insufficient" in full:
@@ -1093,7 +1096,14 @@ async def run():
                 KELLY_FRACTION * 100, MAX_MARKETS_EXPOSURE,
             )
         recommended = BUDGET_PER_MARKET
-        if clob_bal < 5.0 or clob_allow < 5.0:
+        if clob_allow == 0.0:
+            log.error(
+                "%s⛔ ALLOWANCE = $0 — CLOB no puede gastar USDC.e. "
+                "Las órdenes FALLARÁN hasta que apruebes:%s",
+                C.R, C.X,
+            )
+            log.error("%s  → python scripts/approve_allowance.py  (o Polymarket → Settings → Approve)%s", C.R, C.X)
+        elif clob_bal < 5.0 or clob_allow < 5.0:
             log.warning(
                 "Minimum to place orders: $5 balance + $5 allowance (recommended $%.0f+). Wallet may be insufficient.",
                 recommended,

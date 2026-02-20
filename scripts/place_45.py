@@ -444,6 +444,9 @@ def _simple_error(e: Exception, max_len: int = 60) -> str:
     if "rate limit" in str(e).lower():
         return "rate limit — too many requests; will retry later"
     s = str(e).lower()
+    # Error de red / timeout (PolyApiException status_code=None + "Request exc...")
+    if "request exc" in s or ("connection" in s and "error" in s) or "timeout" in s:
+        return "error de red — reintentar en próximo ciclo (comprueba conexión y allowance CLOB)"
     if "400" in str(e) or "allowance" in s or "balance" in s:
         if "allowance" in s:
             return "400: insufficient allowance — approve USDC.e on Polymarket (Settings → Approve)"
@@ -1214,7 +1217,14 @@ async def run():
         _dashboard.set_status("ACTIVO")
         min_bal, min_allow = 5.0, 5.0
         recommended = BUDGET_PER_MARKET
-        if clob_bal < min_bal or clob_allow < min_allow:
+        if clob_allow == 0.0:
+            log.error(
+                "%s⛔ ALLOWANCE = $0 — CLOB no puede gastar USDC.e. "
+                "Las órdenes FALLARÁN hasta que apruebes:%s",
+                C.R, C.X,
+            )
+            log.error("%s  → python scripts/approve_allowance.py  (o Polymarket → Settings → Approve)%s", C.R, C.X)
+        elif clob_bal < min_bal or clob_allow < min_allow:
             log.warning("Minimum to place orders: $%.0f balance + $%.0f allowance (recommended $%.0f+). Your wallet may be insufficient.",
                         min_bal, min_allow, recommended)
             log.warning("Deposit USDC.e at polymarket.com (Balance -> Deposit). Polymarket uses USDC.e, not native USDC.")
