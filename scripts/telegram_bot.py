@@ -66,11 +66,12 @@ DATA_DIR = Path(PROJECT_ROOT) / "data"
 RESTART_REQUEST_FILE = DATA_DIR / "restart_request.txt"
 PAUSE_PLACE_45_FILE = DATA_DIR / "pause_place_45.txt"
 PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
-# ROI 24h baseline: value at 2026-02-19 10:00 Madrid
+# ROI 24h baseline (resets daily at 00:00 Madrid)
 ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
-# ROI general: desde 18/02/2026 con 50$
-ROI_GENERAL_BASELINE_USD = 50.0
-ROI_GENERAL_DATE = "2026-02-18"
+# ROI general baseline: $260 since 20/02/2026
+ROI_GENERAL_BASELINE_USD = 260.0
+ROI_GENERAL_DATE = "2026-02-20"
+ROI_GENERAL_DATE_LABEL = "20/02/2026"
 # Cooldown para "Restart Telegram bot": evita bucle por updates reenviados o clics repetidos
 TELEGRAM_RESTART_COOLDOWN_FILE = DATA_DIR / "telegram_restart_cooldown.txt"
 TELEGRAM_RESTART_COOLDOWN_SECONDS = 45
@@ -90,21 +91,38 @@ logging.basicConfig(
 log = logging.getLogger("telegram_bot")
 
 
+def _is_valid_evm_address(value: str) -> bool:
+    """Basic EVM address validation (0x + 40 hex chars)."""
+    if not value:
+        return False
+    value = value.strip()
+    if len(value) != 42 or not value.startswith("0x"):
+        return False
+    hex_part = value[2:]
+    return all(c in "0123456789abcdefABCDEF" for c in hex_part)
+
+
 def get_wallet_address() -> str:
     """Trading wallet: proxy or EOA from key."""
     proxy = os.getenv("COPY_TRADER_PROXY_WALLET", "").strip() or os.getenv("POLYMARKET_PROXY_WALLET", "").strip()
     if proxy:
-        return proxy
+        if proxy in ("0xYOUR_PROXY_OR_EOA", "YOUR_PROXY_OR_EOA"):
+            log.warning("COPY_TRADER_PROXY_WALLET is placeholder; falling back to EOA address.")
+        elif _is_valid_evm_address(proxy):
+            return proxy
+        else:
+            log.warning("COPY_TRADER_PROXY_WALLET is invalid (%s); falling back to EOA.", proxy[:18])
     return get_eoa_address()
 
 
 def get_eoa_address() -> str:
     """EOA address from POLYMARKET_PRIVATE_KEY (what you see in MetaMask)."""
+    pk = os.environ.get("POLYMARKET_PRIVATE_KEY", "").strip()
+    if not pk or pk == "0xYOUR_PRIVATE_KEY_HERE":
+        return ""
     try:
         from eth_account import Account
-        pk = os.environ.get("POLYMARKET_PRIVATE_KEY", "")
-        if pk:
-            return Account.from_key(pk).address
+        return Account.from_key(pk).address
     except Exception:
         pass
     return ""
@@ -163,7 +181,8 @@ def get_clob_balance_allowance() -> tuple[float, float]:
 
 async def fetch_positions(wallet: str) -> list:
     """Wallet positions from Data API."""
-    if not wallet:
+    if not wallet or not _is_valid_evm_address(wallet):
+        log.debug("fetch_positions skipped: invalid wallet '%s'", wallet)
         return []
     try:
         async with httpx.AsyncClient(timeout=15) as c:
@@ -332,7 +351,7 @@ async def build_dashboard_text_async() -> str:
     # Balance total = USDC.e + valor posiciones (todo lo que hay en MetaMask que trackeamos)
     total_balance_usd = (usdc + total_value) if usdc >= 0 else total_value
 
-    # ROI general: desde 18/02/2026 con 50$
+    # ROI general: baseline fijo (config arriba)
     roi_general_pct = None
     if total_balance_usd >= 0 and ROI_GENERAL_BASELINE_USD > 0:
         roi_general_pct = 100.0 * (total_balance_usd - ROI_GENERAL_BASELINE_USD) / ROI_GENERAL_BASELINE_USD
@@ -348,12 +367,12 @@ async def build_dashboard_text_async() -> str:
     pos_parts.append(f"Total: ~${total_value:,.2f}")
     pos_str = " · ".join(pos_parts)
 
-    # TOTAL (Balance): ROI 24h (reinicio 00:00 Madrid), ROI general (desde 18/02 con 50$), balance en $
+    # TOTAL (Balance): ROI 24h (resets 00:00 Madrid), ROI general (fixed baseline), USD balance
     parts = []
     if roi_24h_pct is not None:
         parts.append(f"ROI 24h: {roi_24h_pct:+.2f}%")
     if roi_general_pct is not None:
-        parts.append(f"ROI: {roi_general_pct:+.2f}%")
+        parts.append(f"ROI since {ROI_GENERAL_DATE_LABEL}: {roi_general_pct:+.2f}%")
     parts.append(f"${total_balance_usd:,.2f}")
     total_line = " · ".join(parts)
 
@@ -364,6 +383,7 @@ async def build_dashboard_text_async() -> str:
     pos_str = _escape_md(pos_str)
     total_line = _escape_md(total_line)
 
+    updated_at = _escape_md(_now_madrid().strftime("%H:%M:%S"))
     lines = [
         f"{E['chart']} **Dashboard**",
         "",
@@ -378,6 +398,8 @@ async def build_dashboard_text_async() -> str:
         "",
         "**TOTAL (Balance)**",
         total_line,
+        "",
+        f"{E['refresh']} _Updated {updated_at} (Madrid)_",
     ]
     return "\n".join(lines)
 
@@ -405,7 +427,14 @@ async def build_positions_text_async(positions: list | None = None) -> str:
         wallet = get_wallet_address()
         positions = await fetch_positions(wallet)
     if not positions:
-        return f"{E['list']} Pos\n\n{E['warn']} No positions."
+        wallet = get_wallet_address()
+        wallet_short = f"{wallet[:8]}…{wallet[-6:]}" if wallet and len(wallet) > 18 else (wallet or "—")
+        return (
+            f"{E['list']} Pos\n\n"
+            f"{E['warn']} No positions.\n"
+            f"Wallet: {wallet_short}\n"
+            "Tip: check `COPY_TRADER_PROXY_WALLET` / `POLYMARKET_PRIVATE_KEY` in .env."
+        )
 
     groups = _group_positions_by_market(positions[:40])
     lines = [f"{E['list']} Pos ({len(groups)} mercados)", ""]
@@ -444,13 +473,13 @@ def positions_keyboard(positions: list):
         btns = []
         for p, idx in group:
             outcome = (p.get("outcome") or p.get("side") or "?")
+            size = _safe_float(p.get("size"), 0)
             if isinstance(outcome, str) and outcome.upper() in ("YES", "UP", "LONG"):
-                label = "SELL UP"
+                label = f"🟩 SELL UP ({size:.0f})"
             elif isinstance(outcome, str) and outcome.upper() in ("NO", "DOWN", "SHORT"):
-                label = "SELL DN"
+                label = f"🟥 SELL DN ({size:.0f})"
             else:
-                size = _safe_float(p.get("size"), 0)
-                label = f"SELL {size:.0f}sh"
+                label = f"💸 SELL {size:.0f} sh"
             btns.append(InlineKeyboardButton(label, callback_data=f"sellpos_{idx}"))
         rows.append(btns)
     rows.append([InlineKeyboardButton(f"{E['back']} Back", callback_data="back")])
@@ -504,8 +533,77 @@ def main_keyboard():
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"{E['chart']} Summary", callback_data="act"), InlineKeyboardButton(f"{E['list']} Pos", callback_data="pos")],
-        [InlineKeyboardButton(f"{E['bot']} Bots", callback_data="bots")],
+        [InlineKeyboardButton(f"{E['bot']} Bots", callback_data="bots"), InlineKeyboardButton(f"{E['money']} Redeem", callback_data="redeem_menu")],
+        [InlineKeyboardButton(f"{E['settings']} Calibration", callback_data="calibration")],
     ])
+
+
+def calibration_keyboard():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 Fill Stats (log)", callback_data="calib_fill_stats")],
+        [InlineKeyboardButton("📆 Backtest 30d  (mensual)", callback_data="calib_bt_30d")],
+        [InlineKeyboardButton("🔔 Backtest 14d  (cambio Polymarket)", callback_data="calib_bt_14d")],
+        [InlineKeyboardButton("🚨 Backtest 7d   (>3 bails)", callback_data="calib_bt_7d")],
+        [InlineKeyboardButton(f"{E['back']} Back", callback_data="back")],
+    ])
+
+
+def build_calibration_text() -> str:
+    kelly   = os.getenv("PLACE_45_KELLY_FRACTION",      "0.13")
+    bail    = os.getenv("PLACE_45_BAIL_PRICE",           "0.72")
+    p_fill  = os.getenv("PLACE_45_P_BOTH_FILL_MODEL",   "0.82")
+    kelly5m = os.getenv("PLACE_45_5M_KELLY_FRACTION",   "0.07")
+    lines = [
+        f"{E['settings']} **Calibration — Kelly & Fill Rate**",
+        "",
+        "Cuando recalibrar:",
+        f"  📅 *Cada semana (30s)*: Pulsa Fill Stats → ver fill rate real vs modelo en el log.",
+        f"  📆 *Cada mes*: Backtest 30d.",
+        f"  🔔 *Tras cambio en Polymarket*: Backtest 14d.",
+        f"  🚨 *Tras racha mala (>3 bails)*: Backtest 7d.",
+        "",
+        "Modelo actual (.env):",
+        f"  Kelly 15m: `{kelly}` | Kelly 5m: `{kelly5m}`",
+        f"  Bail price: `{bail}` | p\\_fill model: `{p_fill}`",
+        "",
+        "_El backtest tarda ~30-60s. El resultado se muestra aqui._",
+    ]
+    return "\n".join(lines)
+
+
+def _read_fill_stats_from_log() -> str:
+    """Lee las ultimas lineas del log de place_45 buscando FILL_SUMMARY y FILL STATS."""
+    log_path = LOG_DIR / "place_45.log"
+    if not log_path.exists():
+        return f"{E['warn']} No se encontro logs/place_45.log"
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            # leer las ultimas 4000 chars del log para buscar las entradas mas recientes
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 4000))
+            tail = f.read()
+        lines = tail.splitlines()
+
+        fill_lines = [l for l in lines if "FILL STATS" in l or "FILL_SUMMARY" in l
+                      or "PAR COMPLETO" in l or "SINGLE LEG" in l or "BAIL-OUT" in l]
+        if not fill_lines:
+            return (
+                f"{E['warn']} Sin entradas FILL en el log reciente.\n"
+                "El bot necesita haber cerrado al menos 1 mercado para registrar fill stats."
+            )
+        # mostrar las ultimas 10 entradas relevantes
+        recent = fill_lines[-10:]
+        result_lines = [f"{E['list']} **Fill Stats** (ultimas entradas en place_45.log)", ""]
+        for l in recent:
+            # extraer solo la parte util (quitar prefijo timestamp/logger)
+            parts = l.split("] ", 1)
+            msg = parts[-1].strip() if len(parts) > 1 else l.strip()
+            result_lines.append(f"`{msg[:100]}`")
+        return "\n".join(result_lines)
+    except Exception as e:
+        return f"{E['warn']} Error leyendo log: {_escape_md(str(e)[:100])}"
 
 
 def bots_keyboard():
@@ -584,11 +682,18 @@ def bot_detail_keyboard(bot_id: str):
     ])
 
 
-async def start(update, context):
-    from telegram import Update
+def _is_chat_allowed(update) -> bool:
+    """Check TELEGRAM_ALLOWED_CHAT_IDS (empty = allow all)."""
     chat_id = update.effective_chat.id if update.effective_chat else None
     allowed = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip()
-    if allowed and chat_id is not None and str(chat_id) not in [x.strip() for x in allowed.split(",") if x.strip()]:
+    if not allowed or chat_id is None:
+        return True
+    allowed_ids = [x.strip() for x in allowed.split(",") if x.strip()]
+    return str(chat_id) in allowed_ids
+
+
+async def start(update, context):
+    if not _is_chat_allowed(update):
         await update.message.reply_text(f"{E['warn']} Not authorized.")
         return
     try:
@@ -596,6 +701,86 @@ async def start(update, context):
     except Exception as e:
         log.exception("dashboard on start")
         text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
+    await update.message.reply_text(text, reply_markup=main_keyboard(), parse_mode="Markdown")
+
+
+async def cmd_summary(update, context):
+    if not _is_chat_allowed(update):
+        await update.message.reply_text(f"{E['warn']} Not authorized.")
+        return
+    try:
+        text = await build_dashboard_text_async()
+    except Exception as e:
+        log.exception("dashboard /summary")
+        text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
+    await update.message.reply_text(text, reply_markup=main_keyboard(), parse_mode="Markdown")
+
+
+async def cmd_pos(update, context):
+    if not _is_chat_allowed(update):
+        await update.message.reply_text(f"{E['warn']} Not authorized.")
+        return
+    try:
+        wallet = get_wallet_address()
+        positions = await fetch_positions(wallet)
+        text = await build_positions_text_async(positions)
+        reply_markup = positions_keyboard(positions) if positions else main_keyboard()
+    except Exception as e:
+        log.exception("positions /pos")
+        text = f"{E['warn']} Error: {e}"
+        reply_markup = main_keyboard()
+    await update.message.reply_text(text, reply_markup=reply_markup, parse_mode=None)
+
+
+async def cmd_bots(update, context):
+    if not _is_chat_allowed(update):
+        await update.message.reply_text(f"{E['warn']} Not authorized.")
+        return
+    await update.message.reply_text(
+        text=f"{E['bot']} **Bots**\n\n{E['fire']} Choose a bot:",
+        reply_markup=bots_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_redeem(update, context):
+    if not _is_chat_allowed(update):
+        await update.message.reply_text(f"{E['warn']} Not authorized.")
+        return
+    await update.message.reply_text(
+        text=f"{E['money']} **Redeem**\n\nChoose method:\n• **Relayer**: gasless (same as place 45).\n• **Onchain**: pays gas in POL.",
+        reply_markup=redeem_submenu_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_calibration(update, context):
+    if not _is_chat_allowed(update):
+        await update.message.reply_text(f"{E['warn']} Not authorized.")
+        return
+    await update.message.reply_text(
+        text=build_calibration_text(),
+        reply_markup=calibration_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_help(update, context):
+    if not _is_chat_allowed(update):
+        await update.message.reply_text(f"{E['warn']} Not authorized.")
+        return
+    text = (
+        "🤖 **Poly-autobetting Bot**\n\n"
+        "Commands:\n"
+        "• /start — open dashboard\n"
+        "• /summary — refresh dashboard\n"
+        "• /pos — view positions\n"
+        "• /bots — bots menu\n"
+        "• /redeem — redeem menu\n"
+        "• /calibration — Kelly calibration menu\n"
+        "• /help — help\n\n"
+        "Tip: you can also use inline buttons for everything."
+    )
     await update.message.reply_text(text, reply_markup=main_keyboard(), parse_mode="Markdown")
 
 
@@ -892,13 +1077,73 @@ async def button(update, context):
 
     if data == "redeem_menu":
         await query.answer()
-        # Sin guion bajo en "place 45" para evitar "Can't parse entities" (Markdown interpreta _ como cursiva)
+        # Avoid underscore in "place 45" to prevent Markdown parse issues.
         await query.edit_message_text(
-            text=f"{E['money']} **Redeem**\n\nElige método:\n• **Relayer**: gasless (como place 45).\n• **Onchain**: pagas gas en POL.",
+            text=f"{E['money']} **Redeem**\n\nChoose method:\n• **Relayer**: gasless (same as place 45).\n• **Onchain**: pays gas in POL.",
             reply_markup=redeem_submenu_keyboard(),
             parse_mode="Markdown",
         )
         return
+
+    async def _run_backtest_and_respond(script_path: str, args: list, days: str, label: str):
+        kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.13")
+        bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.72")
+        cmd_preview = f"`backtest_kelly.py --days {days} --sims 5000 --kelly {kelly} --bail-price {bail}`"
+        await query.edit_message_text(
+            text=(
+                f"{E['settings']} **Backtest Kelly** ({label})\n\n"
+                f"{E['refresh']} Ejecutando {cmd_preview}\n\n"
+                "_Puede tardar hasta 60 segundos…_"
+            ),
+            reply_markup=calibration_keyboard(),
+            parse_mode="Markdown",
+        )
+        try:
+            proc = await asyncio.to_thread(
+                lambda: subprocess.run(
+                    [sys.executable, script_path] + args,
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            )
+            out  = (proc.stdout or "").strip()
+            err  = (proc.stderr or "").strip()
+            if proc.returncode == 0:
+                # Extraer las líneas más relevantes del output (recomendaciones + P95 DD + kelly safe)
+                important = []
+                for line in out.splitlines():
+                    low = line.lower()
+                    if any(kw in low for kw in (
+                        "kelly", "recomend", "p95", "drawdown", "fill", "bail",
+                        "roi", "both", "maker", "taker", "safe", "fraction",
+                    )):
+                        important.append(line.strip())
+                snippet = "\n".join(important[-20:]) if important else out[-600:]
+                alert = (
+                    f"{E['check']} **Backtest {label} completado.**\n\n"
+                    f"```\n{snippet[:900]}\n```\n\n"
+                    f"_Kelly actual: {kelly} | Bail: {bail}_"
+                )
+            else:
+                short = (err or out).strip()[:300]
+                alert = (
+                    f"{E['warn']} **Backtest {label} falló** (code {proc.returncode}).\n\n"
+                    f"```\n{short}\n```"
+                )
+        except subprocess.TimeoutExpired:
+            alert = f"{E['warn']} **Backtest timeout** (3 min). Prueba con menos --sims o ejecuta desde terminal."
+        except Exception as e:
+            log.exception("calib_backtest_%s", label)
+            alert = f"{E['warn']} **Error backtest:** {_escape_md(str(e)[:200])}"
+        await query.edit_message_text(
+            text=alert,
+            reply_markup=calibration_keyboard(),
+            parse_mode="Markdown",
+        )
 
     async def _run_redeem_and_respond(script_path: str, args: list, label: str):
         await query.edit_message_text(
@@ -966,6 +1211,37 @@ async def button(update, context):
         await _run_redeem_and_respond(onchain_script, ["--all"], "Onchain")
         return
 
+    # ── Calibration ────────────────────────────────────────────────────────────
+    if data == "calibration":
+        await query.answer()
+        await query.edit_message_text(
+            text=build_calibration_text(),
+            reply_markup=calibration_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "calib_fill_stats":
+        await query.answer()
+        text = _read_fill_stats_from_log()
+        await query.edit_message_text(
+            text=text,
+            reply_markup=calibration_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data in ("calib_bt_30d", "calib_bt_14d", "calib_bt_7d"):
+        await query.answer()
+        days_map = {"calib_bt_30d": ("30", "mensual"), "calib_bt_14d": ("14", "post-cambio"), "calib_bt_7d": ("7", "post-bail")}
+        days, label = days_map[data]
+        kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.13")
+        bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.72")
+        backtest_script = os.path.join(PROJECT_ROOT, "scripts", "backtest_kelly.py")
+        args  = ["--days", days, "--sims", "5000", "--kelly", kelly, "--bail-price", bail]
+        await _run_backtest_and_respond(backtest_script, args, days, label)
+        return
+
 
 def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -996,6 +1272,12 @@ def main():
     try:
         app = Application.builder().token(token).build()
         app.add_handler(CommandHandler("start", start))
+        app.add_handler(CommandHandler("summary", cmd_summary))
+        app.add_handler(CommandHandler("pos", cmd_pos))
+        app.add_handler(CommandHandler("bots", cmd_bots))
+        app.add_handler(CommandHandler("redeem", cmd_redeem))
+        app.add_handler(CommandHandler("calibration", cmd_calibration))
+        app.add_handler(CommandHandler("help", cmd_help))
         app.add_handler(CallbackQueryHandler(button))
         app.add_error_handler(error_handler)
 

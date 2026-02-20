@@ -96,7 +96,11 @@ SESSION_STATS = {
     "start": datetime.now().isoformat(),
     "orders_placed": 0,
     "orders_failed": 0,
-    "bail_outs": 0,
+    # Fill tracking — base para calcular p_both_fill real vs modelo
+    "markets_entered": 0,       # mercados donde pusimos ≥1 orden
+    "pairs_both_filled": 0,     # UP+DN ambos presentes en el redeem → par completo (+11%)
+    "pairs_one_filled": 0,      # solo una leg presente en el redeem (la otra nunca llenó)
+    "bail_outs": 0,             # bail-out activado (single-leg, precio adverso)
     "redemptions": 0,
     "redeem_failed": 0,
     "total_cost_estimate": 0.0,
@@ -126,11 +130,14 @@ SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 # Con 2 mercados máx → exposición total = 2 × KELLY_FRACTION × bankroll.
 KELLY_ENABLED  = os.getenv("PLACE_45_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")
 KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_KELLY_FRACTION", "0.15"))))
-BAIL_PRICE = 0.72  # Si un lado > 72c y el otro no filled → vender y salir
+BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_BAIL_PRICE", "0.72") or 0.72)))
+# BAIL_PRICE: si el lado ganador supera este precio y el lado perdedor no llenó,
+# el bot vende el lado perdedor en mercado (sell_at_bid). Cuanto más bajo, más
+# agresivo el bail-out (menos pérdida pero más salidas falsas). Default 0.72.
 GAMMA_URL = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"
-DATA_API_HTTP_TIMEOUT = 10.0
+DATA_API_HTTP_TIMEOUT = 5.0
 REF_15M = 1771268400  # known 15m epoch anchor
 CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
 USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
@@ -328,12 +335,24 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     return (budget, shares_up, shares_down)
 
 
+def _get_private_key():
+    """Obtiene POLYMARKET_PRIVATE_KEY de .env; sale con mensaje claro si falta o es placeholder."""
+    pk = os.environ.get("POLYMARKET_PRIVATE_KEY", "").strip()
+    if not pk or pk == "0xYOUR_PRIVATE_KEY_HERE":
+        log.error(
+            "POLYMARKET_PRIVATE_KEY no configurada. Edita .env en la raíz del proyecto "
+            "y pon la clave privada de tu wallet (MetaMask: Cuenta → Detalles → Exportar clave privada)."
+        )
+        sys.exit(1)
+    return pk
+
+
 def init_clob_client():
     """Initialize py-clob-client SDK."""
     from py_clob_client.client import ClobClient
     from py_clob_client.clob_types import ApiCreds
 
-    pk = os.environ["POLYMARKET_PRIVATE_KEY"]
+    pk = _get_private_key()
 
     client = ClobClient(
         "https://clob.polymarket.com",
@@ -373,7 +392,7 @@ def init_relayer():
     return RelayClient(
         relayer_url="https://relayer-v2.polymarket.com",
         chain_id=137,
-        private_key=os.environ["POLYMARKET_PRIVATE_KEY"],
+        private_key=_get_private_key(),
         builder_config=builder_config,
     )
 
@@ -703,6 +722,22 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if up_bal <= 0 and dn_bal <= 0:
                 info["redeemed"] = True
                 continue
+
+            # --- Fill classification (solo si no fue un bail-out previo) ---
+            if not info.get("bailed"):
+                if up_bal > 0 and dn_bal > 0:
+                    SESSION_STATS["pairs_both_filled"] += 1
+                    log.info(" [FILL] PAR COMPLETO — UP=%.1f DN=%.1f → par llenado (%s)",
+                             up_bal, dn_bal, mkt["title"][:40])
+                    log.debug("[FILL_BOTH] ts=%d up=%.1f dn=%.1f", ts, up_bal, dn_bal)
+                else:
+                    SESSION_STATS["pairs_one_filled"] += 1
+                    filled_side  = "UP"  if up_bal > 0 else "DN"
+                    missing_side = "DN"  if up_bal > 0 else "UP"
+                    log.info(" [FILL] SINGLE LEG — solo %s llenó (%.1f shares), %s sin balance",
+                             filled_side, max(up_bal, dn_bal), missing_side)
+                    log.debug("[FILL_ONE] ts=%d filled=%s bal=%.1f", ts, filled_side, max(up_bal, dn_bal))
+
             winning_shares = max(up_bal, dn_bal)
             cost_est = (up_bal + dn_bal) * PRICE
             gain_est = winning_shares * 1.0 - cost_est
@@ -893,7 +928,33 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     r_col = C.C if r_err == 0 else C.Y
     _bl(f" Buy: {o_col}{o_ok} ok {o_err} err{C.X}  Bail: {bails}  Redeem: {r_col}{r_ok} ok {r_err} err{C.X}")
 
-    # Línea 3: ciclo + redeem
+    # Línea 3: Fill stats — p_both_fill real vs modelo
+    n_entered = SESSION_STATS.get("markets_entered", 0)
+    n_both    = SESSION_STATS.get("pairs_both_filled", 0)
+    n_one     = SESSION_STATS.get("pairs_one_filled", 0)
+    n_bails   = bails
+    n_resolved = n_both + n_one + n_bails          # mercados que ya cerraron
+    fill_real  = n_both / n_resolved if n_resolved > 0 else None
+    fill_model = float(os.getenv("PLACE_45_P_BOTH_FILL_MODEL", "0.82"))  # viene del backtest
+    if n_entered > 0:
+        if fill_real is not None:
+            fill_col = (C.G if fill_real >= fill_model * 0.85
+                        else C.Y if fill_real >= fill_model * 0.60
+                        else C.R)
+            delta    = fill_real - fill_model
+            delta_s  = f"{'+' if delta >= 0 else ''}{delta:.2%}"
+            _bl(f" {C.B}FILL STATS{C.X}  Entered: {n_entered}"
+                f"  {C.G}Both: {n_both}{C.X}  {C.Y}One: {n_one}{C.X}  {C.R}Bail: {n_bails}{C.X}"
+                f"  p_fill={fill_col}{fill_real:.1%}{C.X} (model {fill_model:.0%}, Δ{delta_s})")
+        else:
+            _bl(f" {C.B}FILL STATS{C.X}  Entered: {n_entered}"
+                f"  {C.G}Both: 0{C.X}  {C.Y}One: 0{C.X}  {C.R}Bail: 0{C.X}"
+                f"  (sin mercados cerrados aún)")
+        log.debug("[FILL_SUMMARY] entered=%d both=%d one=%d bail=%d fill_real=%s",
+                  n_entered, n_both, n_one, n_bails,
+                  f"{fill_real:.3f}" if fill_real is not None else "N/A")
+
+    # Línea 4: ciclo + redeem
     _bl(f" Ciclo #{loop_count}  |  Next redeem: {next_redeem_s:.0f}s")
 
     # Errores NUEVOS desde el último summary
@@ -1144,6 +1205,16 @@ async def run():
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
             log.info(" Done: %d order(s) placed. Cost: $%.2f", placed, BUDGET_PER_MARKET)
+
+            if placed > 0:
+                SESSION_STATS["markets_entered"] += 1
+            if placed == 1:
+                missing = "DN" if up_id else "UP"
+                log.warning(" [ONE-SIDE] Solo %s colocado — exposición one-sided si llena.",
+                            "UP" if up_id else "DN")
+                log.debug("[ONE_SIDE] ts=%d missing_leg=%s", ts, missing)
+            elif placed == 2:
+                log.debug("[MARKET_ENTERED] ts=%d ambas órdenes en el book", ts)
 
             placed_markets.add(ts)
             past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}

@@ -87,6 +87,7 @@ SESSION_STATS = {
 }
 
 redeem_r_requested = False
+SESSION_START_TOTAL: float | None = None
 
 
 def _start_redeem_r_listener():
@@ -121,8 +122,39 @@ def _user_addresses() -> list[str]:
         return []
     return [a.strip() for a in raw.split(",") if a.strip()]
 
+def _is_valid_evm_address(value: str) -> bool:
+    """Validación básica de dirección EVM (0x + 40 hex)."""
+    if not value:
+        return False
+    value = value.strip()
+    if len(value) != 42 or not value.startswith("0x"):
+        return False
+    hex_part = value[2:]
+    return all(c in "0123456789abcdefABCDEF" for c in hex_part)
+
+
+def _eoa_from_private_key() -> str:
+    """EOA derivada de POLYMARKET_PRIVATE_KEY (MetaMask)."""
+    pk = os.getenv("POLYMARKET_PRIVATE_KEY", "").strip()
+    if not pk or pk == "0xYOUR_PRIVATE_KEY_HERE":
+        return ""
+    try:
+        from eth_account import Account
+        return Account.from_key(pk).address
+    except Exception:
+        return ""
+
+
 def _proxy_wallet() -> str:
-    return os.getenv("COPY_TRADER_PROXY_WALLET", "").strip() or os.getenv("POLYMARKET_PROXY_WALLET", "").strip()
+    proxy = os.getenv("COPY_TRADER_PROXY_WALLET", "").strip() or os.getenv("POLYMARKET_PROXY_WALLET", "").strip()
+    if proxy:
+        if proxy in ("0xYOUR_PROXY_OR_EOA", "YOUR_PROXY_OR_EOA"):
+            log.warning("COPY_TRADER_PROXY_WALLET is placeholder; falling back to EOA.")
+        elif _is_valid_evm_address(proxy):
+            return proxy
+        else:
+            log.warning("COPY_TRADER_PROXY_WALLET invalid (%s); falling back to EOA.", proxy[:18])
+    return _eoa_from_private_key()
 
 # Límite total $ para copiar (no superar este uso aunque haya más balance)
 COPY_TOTAL_BUDGET = max(1.0, min(500.0, float(os.getenv("COPY_TRADER_TOTAL_BUDGET", "50") or 50)))
@@ -243,9 +275,6 @@ def get_usdc_balance(wallet_address: str) -> float:
         return -1.0
 
 
-SUMMARY_SEP = "======================================================="
-
-
 def _position_value_usd(p: dict) -> float:
     """Valor en USD de una posición: currentValue o size * avgPrice."""
     try:
@@ -259,45 +288,123 @@ def _position_value_usd(p: dict) -> float:
     return size * avg
 
 
+_last_summary_error_count = 0  # para no repetir errores ya mostrados
+
+import re as _re_mod
+_ANSI_RE = _re_mod.compile(r'\x1b\[[0-9;]*m')
+_BOX_W = 55  # visible chars between │ and │
+
+
+def _box_line(text: str) -> str:
+    """Pad text (may contain ANSI codes) to _BOX_W visible chars, then reset."""
+    vis = len(_ANSI_RE.sub('', text))
+    return text + C.X + ' ' * max(0, _BOX_W - vis)
+
+
+def _bl(text: str) -> None:
+    """Log one content line inside the summary box."""
+    log.info("%s│%s│%s", C.B, _box_line(text), C.B + C.X)
+
+
+def _short_market_title(title: str) -> str:
+    """Extract market time slot if present; fallback to trimmed title."""
+    m = _re_mod.search(r"\d{1,2}:\d{2}[AP]M[-–]\d{1,2}:\d{2}[AP]M", title)
+    return m.group(0) if m else title[:30]
+
+
+def _merge_positions(positions: list) -> list[dict]:
+    """Group UP+DN positions per market into one row."""
+    by_cid: dict[str, dict] = {}
+    for p in positions:
+        cid = p.get("conditionId") or p.get("condition_id") or p.get("asset", "")
+        if cid not in by_cid:
+            by_cid[cid] = {
+                "title": p.get("title") or p.get("slug") or "?",
+                "shares": 0.0,
+                "value": 0.0,
+            }
+        by_cid[cid]["shares"] += float(p.get("size") or 0)
+        by_cid[cid]["value"] += _position_value_usd(p)
+    return list(by_cid.values())
+
+
 def _log_session_summary(proxy: str = "", positions: list | None = None, loop_count: int = 0, next_redeem_s: float = 0):
-    """Resumen de sesión unificado: USDC.e, Orders, separador, Poll/Cycle + posiciones, separador."""
+    """Summary visual style igual que place_45 (box + tabla + ROI)."""
+    global _last_summary_error_count, SESSION_START_TOTAL
     positions = positions or []
-    n_pos = len(positions)
+    merged = _merge_positions(positions)
+    n_mkts = len(merged)
     usdc = get_usdc_balance(proxy) if proxy else -1
-    positions_value = sum(_position_value_usd(p) for p in positions)
-    total = (usdc + positions_value) if usdc >= 0 else positions_value
+    pos_val = sum(m["value"] for m in merged)
+    total = (usdc + pos_val) if usdc >= 0 else pos_val
+    _session_roi = None
+    if total >= 0:
+        if SESSION_START_TOTAL is None:
+            SESSION_START_TOTAL = total
+        if SESSION_START_TOTAL and SESSION_START_TOTAL > 0:
+            pnl = total - SESSION_START_TOTAL
+            roi_pct = (pnl / SESSION_START_TOTAL) * 100.0
+            _session_roi = {
+                "start_balance": SESSION_START_TOTAL,
+                "pnl": round(pnl, 2),
+                "roi_pct": round(roi_pct, 2),
+            }
     try:
         from src.bot.balance_log import update_bot_balance
-        update_bot_balance("copy_trader", usdc if usdc >= 0 else None, total, n_pos)
+        update_bot_balance("copy_trader", usdc if usdc >= 0 else None, total, len(positions))
     except Exception:
         pass
+
+    top_fill = "─── SESSION SUMMARY " + "─" * (_BOX_W - 20)
     log.info("")
-    log.info("%s===== SESSION SUMMARY =====%s", C.B, C.X)
-    if usdc >= 0:
-        log.info(" %sUSDC.e: $%.2f  Pos: %d  TOTAL: $%.2f%s", C.Y, usdc, n_pos, total, C.X)
-    else:
-        log.info(" %sUSDC.e: —  Pos: %d  TOTAL: $%.2f%s", C.Y, n_pos, total, C.X)
-    redeem_tx = SESSION_STATS["redemptions"] + SESSION_STATS["redeem_failed"]
-    log.info(" %sOrders: %d placed, %d failed | Sells: %d | Redeems: %d (failed: %d) (%d tx)%s",
-             C.Y, SESSION_STATS["orders_placed"], SESSION_STATS["orders_failed"],
-             SESSION_STATS["sells"], SESSION_STATS["redemptions"], SESSION_STATS["redeem_failed"], redeem_tx, C.X)
-    if SESSION_STATS["errors"]:
-        log.info(" %sErrors: %d%s", C.Y, len(SESSION_STATS["errors"]), C.X)
-        for err in SESSION_STATS["errors"][-10:]:
-            t = err.get("type", "?")
-            msg = err.get("hint") or err.get("error") or err.get("side", "")
-            if msg and str(msg) != t:
-                log.info("   %s— %s: %s%s", C.Y, t, str(msg)[:100], C.X)
-            else:
-                log.info("   %s— %s%s", C.Y, t, C.X)
-    log.info("%s%s%s", C.B, SUMMARY_SEP, C.X)
-    log.info(" %sPoll #%d%s | Positions: %d | Next redeem in %.0fs",
-             C.B, loop_count, C.X, n_pos, next_redeem_s)
-    for p in positions[:8]:
-        title = (p.get("title") or p.get("slug") or "?")[:50]
-        size = float(p.get("size") or 0)
-        log.info("    %s%s — %.1f shares", C.Y, title, size)
-    log.info("%s%s%s", C.B, SUMMARY_SEP, C.X)
+    log.info("%s┌%s┐%s", C.B, top_fill, C.X)
+
+    # Linea 1: balances
+    usdc_str = f"${usdc:.2f}" if usdc >= 0 else "—"
+    pos_str = f"${pos_val:.2f}"
+    _bl(f" {C.Y}USDC.e {usdc_str:<9}{C.X}Pos: {n_mkts} ({C.Y}{pos_str}{C.X})  Total: {C.Y}${total:.2f}{C.X}")
+
+    # Linea 2: stats de copy_trader
+    o_ok = SESSION_STATS["orders_placed"]
+    o_err = SESSION_STATS["orders_failed"]
+    sells = SESSION_STATS["sells"]
+    r_ok = SESSION_STATS["redemptions"]
+    r_err = SESSION_STATS["redeem_failed"]
+    o_col = C.G if o_err == 0 else C.Y
+    r_col = C.C if r_err == 0 else C.Y
+    _bl(f" Buy: {o_col}{o_ok} ok {o_err} err{C.X}  Sell: {sells}  Redeem: {r_col}{r_ok} ok {r_err} err{C.X}")
+
+    # Linea 3: ciclo + redeem
+    _bl(f" Ciclo #{loop_count}  |  Next redeem: {next_redeem_s:.0f}s")
+
+    # Errores nuevos desde ultimo summary
+    all_errors = SESSION_STATS.get("errors", [])
+    new_errors = all_errors[_last_summary_error_count:]
+    _last_summary_error_count = len(all_errors)
+    if new_errors:
+        for err in new_errors[-3:]:
+            msg = (err.get("error") or err.get("hint") or err.get("side") or "?")[:60]
+            _bl(f"  {C.Y}! {msg}{C.X}")
+
+    # Posiciones agrupadas por mercado
+    if merged:
+        _bl(f" {C.B}{'Mercado':<22}  {'Shares':>6}  {'Valor':>8}{C.X}")
+        log.info("%s│%s│%s", C.B, _box_line(f" {'─'*22}  {'─'*6}  {'─'*8}"), C.B + C.X)
+        for m in merged[:6]:
+            slot = _short_market_title(m["title"])
+            _bl(f"   {C.Y}{slot:<22}{C.X}  {m['shares']:>6.0f}  ${m['value']:>7.2f}")
+
+    # ROI de sesion (desde el arranque actual del bot)
+    if _session_roi:
+        pnl_col = C.G if _session_roi["pnl"] >= 0 else C.R
+        sign = "+" if _session_roi["pnl"] >= 0 else ""
+        _bl(
+            f" Session ROI  base ${_session_roi['start_balance']:.2f}"
+            f"  PnL {pnl_col}{sign}${_session_roi['pnl']:.2f}{C.X}"
+            f"  ({pnl_col}{sign}{_session_roi['roi_pct']:.2f}%{C.X})"
+        )
+
+    log.info("%s└%s┘%s", C.B, "─" * _BOX_W, C.X)
 
 
 def _simple_error(e: Exception, max_len: int = 60) -> str:
@@ -757,11 +864,9 @@ async def run():
         log.error("COPY_TRADER_USER_ADDRESSES empty")
         return
     if not proxy:
-        log.warning("COPY_TRADER_PROXY_WALLET empty, using EOA")
-        from eth_account import Account
-        pk = os.getenv("POLYMARKET_PRIVATE_KEY", "")
-        if pk:
-            proxy = Account.from_key(pk).address
+        log.error("No wallet detected for copy_trader. Set COPY_TRADER_PROXY_WALLET or POLYMARKET_PRIVATE_KEY in .env")
+        return
+    log.info(" %sWallet (copy_trader): %s%s", C.B, proxy, C.X)
 
     client = init_clob_client()
     relayer = init_relayer()
