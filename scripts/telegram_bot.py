@@ -331,17 +331,24 @@ _RE_MARKET_TIME = re.compile(r"\d{1,2}:\d{2}\s*[AP]M\s*[-–]\s*\d{1,2}:\d{2}\s*
 _RE_TIMEFRAME   = re.compile(r"(btc[- _]updown[- _])?(15m|5m)", re.IGNORECASE)
 
 
-def _market_label_from_title(title: str) -> str:
-    """Extrae 'H:MMam–H:MMam' del título. Si no hay hora, devuelve título recortado."""
+def _market_label_from_title(title: str, slug: str = "") -> str:
+    """Extrae 'H:MMam–H:MMam [5m|15m]' del título/slug."""
+    # Detectar timeframe desde slug o título
+    tf_match = _RE_TIMEFRAME.search(slug) or _RE_TIMEFRAME.search(title)
+    badge = ""
+    if tf_match:
+        tf = tf_match.group(2).lower()   # "5m" o "15m"
+        badge = f" ·{tf}"
+
     m = _RE_MARKET_TIME.search(title)
     if m:
         raw = m.group(0)
-        # Normalizar a formato compacto "1:45PM–2:00PM"
         raw = re.sub(r"\s*[-–]\s*", "–", raw).replace(" ", "")
-        return raw
+        return raw + badge
+
     # Fallback: quitar prefijos comunes de BTC
     clean = re.sub(r"(?i)will bitcoin (go )?(up|down) (from|to) ", "", title).strip()
-    return clean[:20] or title[:20]
+    return (clean[:20] or title[:20]) + badge
 
 
 async def build_dashboard_text_async() -> str:
@@ -436,8 +443,8 @@ async def build_dashboard_text_async() -> str:
     return "\n".join(lines)
 
 
-def _group_positions_by_market(positions: list) -> list[tuple[str, list[tuple[dict, int]]]]:
-    """Agrupa posiciones por conditionId. Cada grupo: (title, [(pos, idx_original), ...])."""
+def _group_positions_by_market(positions: list) -> list[tuple[str, str, list[tuple[dict, int]]]]:
+    """Agrupa posiciones por conditionId. Cada grupo: (title, slug, [(pos, idx_original), ...])."""
     by_cid: dict[str, list[tuple[dict, int]]] = {}
     for i, p in enumerate(positions):
         cid = p.get("conditionId") or p.get("condition_id") or ""
@@ -448,8 +455,10 @@ def _group_positions_by_market(positions: list) -> list[tuple[str, list[tuple[di
         by_cid[cid].append((p, i))
     out = []
     for cid, group in by_cid.items():
-        title = (group[0][0].get("title") or group[0][0].get("slug") or "?")[:50].strip()
-        out.append((title, group))
+        p0    = group[0][0]
+        title = (p0.get("title") or p0.get("slug") or "?")[:50].strip()
+        slug  = (p0.get("slug")  or p0.get("market") or "").lower()
+        out.append((title, slug, group))
     return out
 
 
@@ -472,8 +481,8 @@ async def build_positions_text_async(positions: list | None = None) -> str:
     total_all   = 0.0
     group_data  = []
 
-    for title, group in groups:
-        label       = _market_label_from_title(title)
+    for title, slug, group in groups:
+        label       = _market_label_from_title(title, slug)
         total_value = 0.0
         total_cost  = 0.0
         legs        = []
@@ -518,7 +527,7 @@ def positions_keyboard(positions: list):
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     groups = _group_positions_by_market(positions[:40])
     rows = []
-    for _, group in groups:
+    for _, _slug, group in groups:
         btns = []
         for p, idx in group:
             outcome = (p.get("outcome") or p.get("side") or "?")
