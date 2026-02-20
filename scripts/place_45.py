@@ -507,7 +507,7 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
 MIN_BAIL_BID = float(os.getenv("PLACE_45_MIN_BAIL_BID", "0.04"))
 
 
-async def await sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
+async def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
     """Place a limit SELL at the current best bid. Returns order ID or None."""
     from py_clob_client.order_builder.constants import SELL
     from py_clob_client.clob_types import OrderArgs, OrderType
@@ -585,7 +585,7 @@ async def await sell_at_bid(client, token_id: str, shares: float, side_label: st
     return None
 
 
-async def await cancel_market_orders(client, token_ids: set):
+async def cancel_market_orders(client, token_ids: set):
     """Cancel all live orders for the given token IDs. Async para no bloquear el event loop."""
     try:
         orders = await asyncio.to_thread(client.get_orders)

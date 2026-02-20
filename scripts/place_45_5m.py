@@ -470,7 +470,7 @@ def check_ctf_allowance(wallet_address: str) -> bool:
         return True  # Si no podemos verificar, asumimos OK
 
 
-async def await sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
+async def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
     """Place a limit SELL at the current best bid. Returns order ID or None. Async para no bloquear el event loop."""
     from py_clob_client.order_builder.constants import SELL
     from py_clob_client.clob_types import OrderArgs, OrderType
@@ -523,7 +523,7 @@ async def await sell_at_bid(client, token_id: str, shares: float, side_label: st
     return None
 
 
-async def await cancel_market_orders(client, token_ids: set):
+async def cancel_market_orders(client, token_ids: set):
     """Cancel all live orders for the given token IDs. Async para no bloquear el event loop."""
     try:
         orders = await asyncio.to_thread(client.get_orders)
