@@ -14,26 +14,27 @@ Reglas:
 try:
     import colorama
     colorama.init()
-    _G = "\033[92m"
-    _R = "\033[91m"
-    _C = "\033[96m"
-    _M = "\033[95m"
-    _Y = "\033[93m"
-    _B = "\033[94m"
     _X = "\033[0m"
+    _B = "\033[1;34m"   # Blue - general
+    _G = "\033[1;32m"  # Green - buys
+    _R = "\033[1;31m"  # Red - sells
+    _Y = "\033[1;33m"  # Yellow - balance, highlights
+    _C = "\033[1;36m"  # Cyan - redeems
+    _M = "\033[1;35m"  # Magenta - alerts
+    _COMPRA = _G
+    _VENTA = "\033[1;33m"   # Yellow - sell placed
+    _REDEEM = _C
 except ImportError:
-    _G = _R = _C = _M = _Y = _B = _X = ""
+    _X = _B = _G = _R = _Y = _C = _M = _COMPRA = _VENTA = _REDEEM = ""
 
 
 class Colores:
-    """Acceso a códigos ANSI. Uso: C.G, C.R, C.X, etc."""
-    G = _G   # Verde  - Compras
-    R = _R   # Rojo   - Ventas
-    C = _C   # Cyan   - Redeems
-    M = _M   # Magenta - Alertas, precio recibido
-    Y = _Y   # Amarillo - Saldo, destacado
-    B = _B   # Azul   - Info general
-    X = _X   # Reset
+    """Console colors: B=blue, G=green, R=red, Y=yellow, C=cyan, M=magenta; COMPRA/VENTA/REDEEM for real actions."""
+    X = _X
+    B, G, R, Y, C, M = _B, _G, _R, _Y, _C, _M
+    COMPRA = _COMPRA
+    VENTA = _VENTA
+    REDEEM = _REDEEM
 
 
 C = Colores()

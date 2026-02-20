@@ -1,0 +1,1015 @@
+"""
+Telegram bot: dashboard (USDC.e, POL, positions), Bots (Restart / Pause-Resume / Parameters), Redeem all.
+Requires .env with TELEGRAM_BOT_TOKEN. Optional: TELEGRAM_ALLOWED_CHAT_IDS.
+Actions (Redeem all, Restart, Pause/Resume) show a message until done, then return to Summary with ✅ or ❌.
+With run_all.py, Restart affects place_45 and copy_trader. See docs/TELEGRAM_BOT.md.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+try:
+    from zoneinfo import ZoneInfo
+    _ZONEINFO_AVAILABLE = True
+except ImportError:
+    ZoneInfo = None  # type: ignore
+    _ZONEINFO_AVAILABLE = False
+
+# Madrid in Feb = CET = UTC+1 (Windows may lack tzdata, so fallback)
+MADRID_TZ = timezone(timedelta(hours=1))
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)
+os.chdir(PROJECT_ROOT)
+
+from dotenv import load_dotenv
+load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+
+import httpx
+from src.polygon_rpc import get_polygon_w3
+
+# --- Emojis ---
+E = {
+    "wallet": "👛",
+    "chart": "📊",
+    "list": "📋",
+    "bot": "🤖",
+    "refresh": "🔄",
+    "money": "💰",
+    "market": "📈",
+    "settings": "⚙️",
+    "play": "▶️",
+    "back": "◀️",
+    "check": "✅",
+    "warn": "⚠️",
+    "fire": "🔥",
+    "pos": "📍",
+    "profit_up": "🟢",
+    "profit_dn": "🔴",
+    "gas": "⛽",
+}
+
+# --- Config ---
+DATA_API = "https://data-api.polymarket.com"
+POSITIONS_URL = f"{DATA_API}/positions"
+USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+LOG_DIR = Path(PROJECT_ROOT) / "logs"
+DATA_DIR = Path(PROJECT_ROOT) / "data"
+RESTART_REQUEST_FILE = DATA_DIR / "restart_request.txt"
+PAUSE_PLACE_45_FILE = DATA_DIR / "pause_place_45.txt"
+PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
+# ROI 24h baseline: value at 2026-02-19 10:00 Madrid
+ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
+# ROI general: desde 18/02/2026 con 50$
+ROI_GENERAL_BASELINE_USD = 50.0
+ROI_GENERAL_DATE = "2026-02-18"
+# Cooldown para "Restart Telegram bot": evita bucle por updates reenviados o clics repetidos
+TELEGRAM_RESTART_COOLDOWN_FILE = DATA_DIR / "telegram_restart_cooldown.txt"
+TELEGRAM_RESTART_COOLDOWN_SECONDS = 45
+# PID files para reiniciar place_45 / copy_trader cuando el bot corre en solitario (sin run_all)
+PLACE_45_PID_FILE = DATA_DIR / "place_45.pid"
+COPY_TRADER_PID_FILE = DATA_DIR / "copy_trader.pid"
+LOG_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(exist_ok=True)
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    level=logging.INFO,
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler(LOG_DIR / "telegram_bot.log", encoding="utf-8"),
+    ],
+)
+log = logging.getLogger("telegram_bot")
+
+
+def get_wallet_address() -> str:
+    """Trading wallet: proxy or EOA from key."""
+    proxy = os.getenv("COPY_TRADER_PROXY_WALLET", "").strip() or os.getenv("POLYMARKET_PROXY_WALLET", "").strip()
+    if proxy:
+        return proxy
+    return get_eoa_address()
+
+
+def get_eoa_address() -> str:
+    """EOA address from POLYMARKET_PRIVATE_KEY (what you see in MetaMask)."""
+    try:
+        from eth_account import Account
+        pk = os.environ.get("POLYMARKET_PRIVATE_KEY", "")
+        if pk:
+            return Account.from_key(pk).address
+    except Exception:
+        pass
+    return ""
+
+
+def get_usdc_balance(wallet: str) -> float:
+    """USDC.e balance on Polygon (MetaMask)."""
+    if not wallet or len(wallet) < 42:
+        return -1.0
+    try:
+        from web3 import Web3
+        w3 = get_polygon_w3(timeout=12)
+        addr_hex = wallet[2:] if wallet.startswith("0x") else wallet
+        data = "0x70a08231" + addr_hex.zfill(64)
+        result = w3.eth.call({"to": Web3.to_checksum_address(USDC_ADDRESS), "data": data})
+        return int(result.hex(), 16) / 1e6
+    except Exception as e:
+        log.warning("get_usdc_balance falló para %s: %s", wallet[:10] + "…", e)
+        return -1.0
+
+
+def get_pol_balance(wallet: str) -> float:
+    """POL balance (Polygon) in MetaMask — gas."""
+    if not wallet or len(wallet) < 42:
+        return -1.0
+    try:
+        from web3 import Web3
+        w3 = get_polygon_w3(timeout=12)
+        bal_wei = w3.eth.get_balance(Web3.to_checksum_address(wallet))
+        return int(bal_wei) / 1e18
+    except Exception as e:
+        log.warning("get_pol_balance falló para %s: %s", wallet[:10] + "…", e)
+        return -1.0
+
+
+def get_clob_balance_allowance() -> tuple[float, float]:
+    """USDC balance and allowance on CLOB (Polymarket). Same API as place_45."""
+    try:
+        from py_clob_client.client import ClobClient
+        from py_clob_client.clob_types import ApiCreds, BalanceAllowanceParams, AssetType
+        pk = os.environ.get("POLYMARKET_PRIVATE_KEY", "")
+        if not pk:
+            return -1.0, -1.0
+        client = ClobClient("https://clob.polymarket.com", chain_id=137, key=pk, signature_type=0)
+        client.set_api_creds(client.derive_api_key())
+        bal = client.get_balance_allowance(
+            BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=0)
+        )
+        b = int(bal.get("balance", "0")) / 1e6
+        a = int(bal.get("allowance", "0")) / 1e6
+        return b, a
+    except Exception as e:
+        log.debug("get_clob_balance: %s", e)
+        return -1.0, -1.0
+
+
+async def fetch_positions(wallet: str) -> list:
+    """Wallet positions from Data API."""
+    if not wallet:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(POSITIONS_URL, params={"user": wallet})
+            r.raise_for_status()
+            data = r.json()
+            return data if isinstance(data, list) else []
+    except Exception as e:
+        log.debug("fetch_positions: %s", e)
+        return []
+
+
+def _safe_float(v, default=0.0):
+    try:
+        return float(v) if v is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _init_clob_client():
+    """CLOB client para órdenes (igual que copy_trader)."""
+    from py_clob_client.client import ClobClient
+    from py_clob_client.clob_types import ApiCreds
+    pk = os.environ.get("POLYMARKET_PRIVATE_KEY", "")
+    if not pk:
+        raise ValueError("POLYMARKET_PRIVATE_KEY no está en .env")
+    client = ClobClient("https://clob.polymarket.com", chain_id=137, key=pk, signature_type=0)
+    api_key = os.getenv("POLYMARKET_API_KEY", "")
+    api_secret = os.getenv("POLYMARKET_API_SECRET", "")
+    passphrase = os.getenv("POLYMARKET_PASSPHRASE", "")
+    if api_key and api_secret and passphrase:
+        client.set_api_creds(ApiCreds(api_key=api_key, api_secret=api_secret, api_passphrase=passphrase))
+    else:
+        client.set_api_creds(client.derive_api_key())
+    return client
+
+
+def _sell_at_bid(client, token_id: str, shares: float, label: str) -> tuple[bool, str]:
+    """Venta al mejor bid (lógica copy_trader). Devuelve (ok, mensaje)."""
+    from py_clob_client.order_builder.constants import SELL
+    from py_clob_client.clob_types import OrderArgs, OrderType
+    try:
+        book = client.get_order_book(token_id)
+        if shares < 0.5:
+            return False, "insufficient shares (<0.5)"
+        bids = book.bids if hasattr(book, "bids") else (getattr(book, "bids", None) or [])
+        if not bids:
+            return False, "no bids"
+        best_bid = float(bids[0].price)
+        if best_bid <= 0:
+            return False, "invalid bid"
+        size_int = max(1, int(round(shares)))
+        order_args = OrderArgs(
+            token_id=token_id,
+            price=best_bid,
+            size=float(size_int),
+            side=SELL,
+            expiration=int(time.time()) + 300,
+        )
+        signed = client.create_order(order_args)
+        result = client.post_order(signed, OrderType.GTD)
+        oid = result.get("orderID", result.get("id", ""))
+        if oid:
+            log.info("Telegram SELL %s %.0f @ %.2f [%s]", label[:20], shares, best_bid, oid[:12])
+            return True, f"Orden colocada @ {best_bid:.2f}"
+    except Exception as e:
+        msg = str(e).strip()[:120]
+        if "400" in msg:
+            msg = "venta rechazada (mercado/book)"
+        elif "429" in msg:
+            msg = "rate limit; reintentar más tarde"
+        log.warning("Telegram SELL failed %s: %s", label[:20], msg)
+        return False, msg
+    return False, "error desconocido"
+
+
+def _escape_md(s: str) -> str:
+    """Escape Markdown special chars so Telegram does not break (_, *, etc.)."""
+    if not s:
+        return s
+    return s.replace("\\", "\\\\").replace("_", "\\_").replace("*", "\\*").replace("[", "\\[").replace("`", "\\`")
+
+
+def _now_madrid() -> datetime:
+    """Current time in Europe/Madrid (CET = UTC+1 in Feb)."""
+    if _ZONEINFO_AVAILABLE and ZoneInfo:
+        try:
+            return datetime.now(ZoneInfo("Europe/Madrid"))
+        except Exception:
+            pass
+    return datetime.now(MADRID_TZ)
+
+
+def _today_madrid_str() -> str:
+    """Fecha de hoy en Madrid (YYYY-MM-DD) para comparar con baseline 24h."""
+    return _now_madrid().strftime("%Y-%m-%d")
+
+
+def _read_roi_baseline_24h() -> tuple[float | None, str | None]:
+    """Lee baseline 24h: (value, date). Si date != hoy Madrid, el baseline está obsoleto."""
+    if not ROI_BASELINE_FILE.exists():
+        return None, None
+    try:
+        data = json.loads(ROI_BASELINE_FILE.read_text(encoding="utf-8"))
+        return float(data.get("value")), data.get("date")
+    except Exception:
+        return None, None
+
+
+def _write_roi_baseline_24h(total_value: float, date_str: str) -> None:
+    """Guarda baseline 24h para la fecha date_str (YYYY-MM-DD Madrid)."""
+    DATA_DIR.mkdir(exist_ok=True)
+    ROI_BASELINE_FILE.write_text(
+        json.dumps({"value": total_value, "date": date_str}, indent=0),
+        encoding="utf-8",
+    )
+
+
+def _ensure_roi_baseline_24h(total_value: float) -> float | None:
+    """
+    ROI 24h se reinicia cada día a 00:00 Madrid.
+    Si estamos en un día nuevo, guarda el valor actual como baseline del día.
+    Devuelve el baseline a usar para 24h (valor de hoy a 00:00) o None.
+    """
+    today = _today_madrid_str()
+    baseline_val, baseline_date = _read_roi_baseline_24h()
+    if baseline_date != today:
+        if total_value >= 0:
+            _write_roi_baseline_24h(total_value, today)
+            log.info("ROI 24h baseline reset (00:00 Madrid): %.2f $ para %s", total_value, today)
+        return total_value
+    return baseline_val
+
+
+def _center(line: str, width: int = 30) -> str:
+    """Center a line in fixed width (monospace block)."""
+    line = line.strip()
+    if len(line) >= width:
+        return line
+    pad = (width - len(line)) // 2
+    return " " * pad + line
+
+
+async def build_dashboard_text_async() -> str:
+    """Dashboard: title, wallet, USDC.e, POL, positions summary."""
+    wallet = get_wallet_address()
+    eoa = get_eoa_address()
+    metamask_wallet = eoa if eoa else wallet
+    usdc = get_usdc_balance(metamask_wallet)
+    pol = get_pol_balance(metamask_wallet)
+    positions = await fetch_positions(wallet)
+
+    total_size = sum(_safe_float(p.get("size")) for p in positions)
+    total_value = 0.0
+    for p in positions:
+        v = _safe_float(p.get("currentValue"))
+        if v <= 0:
+            v = _safe_float(p.get("size")) * _safe_float(p.get("avgPrice"), 0.5)
+        total_value += v
+
+    baseline_24h = _ensure_roi_baseline_24h(total_value)
+    roi_24h_pct = None
+    if baseline_24h is not None and baseline_24h > 0 and total_value >= 0:
+        roi_24h_pct = 100.0 * (total_value - baseline_24h) / baseline_24h
+
+    # Balance total = USDC.e + valor posiciones (todo lo que hay en MetaMask que trackeamos)
+    total_balance_usd = (usdc + total_value) if usdc >= 0 else total_value
+
+    # ROI general: desde 18/02/2026 con 50$
+    roi_general_pct = None
+    if total_balance_usd >= 0 and ROI_GENERAL_BASELINE_USD > 0:
+        roi_general_pct = 100.0 * (total_balance_usd - ROI_GENERAL_BASELINE_USD) / ROI_GENERAL_BASELINE_USD
+
+    wallet_short = f"{wallet[:8]}…{wallet[-6:]}" if wallet and len(wallet) > 18 else (wallet or "—")
+    usdc_str = f"${usdc:,.2f}" if usdc >= 0 else "—"
+    pol_str = f"{pol:,.4f} POL" if pol >= 0 else "—"
+
+    # Línea Pos: "Pos 6 · ~140 sh · -66.92% · Total: ~$72.39"
+    pos_parts = [f"Pos {len(positions)}", f"~{total_size:.0f} sh"]
+    if roi_24h_pct is not None:
+        pos_parts.append(f"{roi_24h_pct:+.2f}%")
+    pos_parts.append(f"Total: ~${total_value:,.2f}")
+    pos_str = " · ".join(pos_parts)
+
+    # TOTAL (Balance): ROI 24h (reinicio 00:00 Madrid), ROI general (desde 18/02 con 50$), balance en $
+    parts = []
+    if roi_24h_pct is not None:
+        parts.append(f"ROI 24h: {roi_24h_pct:+.2f}%")
+    if roi_general_pct is not None:
+        parts.append(f"ROI: {roi_general_pct:+.2f}%")
+    parts.append(f"${total_balance_usd:,.2f}")
+    total_line = " · ".join(parts)
+
+    # Escape Markdown en partes dinámicas
+    wallet_short = _escape_md(wallet_short)
+    usdc_str = _escape_md(usdc_str)
+    pol_str = _escape_md(pol_str)
+    pos_str = _escape_md(pos_str)
+    total_line = _escape_md(total_line)
+
+    lines = [
+        f"{E['chart']} **Dashboard**",
+        "",
+        f"{E['wallet']} {wallet_short}",
+        f"{E['pos']} {pos_str}",
+        "",
+        f"{E['money']} **USDC.e** (MetaMask)",
+        usdc_str,
+        "",
+        f"{E['gas']} **POL** (Polygon, gas)",
+        pol_str,
+        "",
+        "**TOTAL (Balance)**",
+        total_line,
+    ]
+    return "\n".join(lines)
+
+
+def _group_positions_by_market(positions: list) -> list[tuple[str, list[tuple[dict, int]]]]:
+    """Agrupa posiciones por conditionId. Cada grupo: (title, [(pos, idx_original), ...])."""
+    by_cid: dict[str, list[tuple[dict, int]]] = {}
+    for i, p in enumerate(positions):
+        cid = p.get("conditionId") or p.get("condition_id") or ""
+        if not cid:
+            cid = f"_single_{i}"
+        if cid not in by_cid:
+            by_cid[cid] = []
+        by_cid[cid].append((p, i))
+    out = []
+    for cid, group in by_cid.items():
+        title = (group[0][0].get("title") or group[0][0].get("slug") or "?")[:50].strip()
+        out.append((title, group))
+    return out
+
+
+async def build_positions_text_async(positions: list | None = None) -> str:
+    """Posiciones agrupadas por mercado (1 fila = 1 mercado UP+DOWN). Valor y ROI combinados."""
+    if positions is None:
+        wallet = get_wallet_address()
+        positions = await fetch_positions(wallet)
+    if not positions:
+        return f"{E['list']} Pos\n\n{E['warn']} No positions."
+
+    groups = _group_positions_by_market(positions[:40])
+    lines = [f"{E['list']} Pos ({len(groups)} mercados)", ""]
+    for num, (title, group) in enumerate(groups, 1):
+        total_value = 0.0
+        total_cost = 0.0
+        parts = []
+        for p, _ in group:
+            v = _safe_float(p.get("currentValue"))
+            if v <= 0:
+                v = _safe_float(p.get("size")) * _safe_float(p.get("avgPrice"), 0.5)
+            pnl = _safe_float(p.get("cashPnl"))
+            total_value += v
+            total_cost += v - pnl
+            size = _safe_float(p.get("size"), 0)
+            outcome = (p.get("outcome") or p.get("side") or "?").upper()[:4]
+            parts.append(f"{outcome} {size:.0f}")
+        roi_pct = (100.0 * (total_value - total_cost) / total_cost) if total_cost and total_cost > 0 else 0.0
+        emoji = E["profit_up"] if roi_pct >= 0 else E["profit_dn"]
+        val_str = f"{total_value:.0f}$" if total_value >= 10 else f"{total_value:.2f}$"
+        roi_str = f"({roi_pct:+.1f}%)"
+        leg_str = " · ".join(parts)
+        lines.append(f"{emoji} {num}. {title[:36]}")
+        lines.append(f"     —   {val_str} {roi_str}  ·  {leg_str} sh")
+    if len(positions) > 40:
+        lines.append(f"\n+{len(positions) - 40} posiciones más")
+    return "\n".join(lines)
+
+
+def positions_keyboard(positions: list):
+    """Teclado: una fila por mercado con botones SELL por cada outcome (UP/DN)."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    groups = _group_positions_by_market(positions[:40])
+    rows = []
+    for _, group in groups:
+        btns = []
+        for p, idx in group:
+            outcome = (p.get("outcome") or p.get("side") or "?")
+            if isinstance(outcome, str) and outcome.upper() in ("YES", "UP", "LONG"):
+                label = "SELL UP"
+            elif isinstance(outcome, str) and outcome.upper() in ("NO", "DOWN", "SHORT"):
+                label = "SELL DN"
+            else:
+                size = _safe_float(p.get("size"), 0)
+                label = f"SELL {size:.0f}sh"
+            btns.append(InlineKeyboardButton(label, callback_data=f"sellpos_{idx}"))
+        rows.append(btns)
+    rows.append([InlineKeyboardButton(f"{E['back']} Back", callback_data="back")])
+    return InlineKeyboardMarkup(rows)
+
+
+def get_place_45_params() -> str:
+    """Current place_45 parameters (from code/env)."""
+    # place_45 usa constantes en código; no todas están en .env
+    total = os.getenv("PLACE_45_TOTAL_BUDGET", "70")
+    reserve = os.getenv("PLACE_45_RESERVE_PCT", "0.20")
+    per_market = os.getenv("PLACE_45_BUDGET_PER_MARKET", "30")
+    price = os.getenv("PLACE_45_PRICE", "0.45")
+    lines = [
+        f"{E['bot']} **place_45** {E['settings']} — Parameters",
+        "",
+        f"{E['money']} TOTAL_BUDGET: {total} $",
+        f"RESERVE_PCT: {reserve}",
+        f"BUDGET_PER_MARKET: {per_market} $",
+        f"PRICE: {price}",
+        "",
+        f"_Default values in scripts/place_45.py_",
+    ]
+    return "\n".join(lines)
+
+
+def get_copy_trader_params() -> str:
+    """Current copy_trader parameters from .env."""
+    def env(key: str, default: str) -> str:
+        return os.getenv(key, default)
+
+    lines = [
+        f"{E['bot']} **copy_trader** {E['settings']} — Parameters",
+        "",
+        f"{E['money']} COPY_SIZE_USD: {env('COPY_TRADER_COPY_SIZE_USD', '15.0')}",
+        f"COPY_PCT: {env('COPY_TRADER_PCT', '65')} %",
+        f"MAX_USD_PER_MARKET: {env('COPY_TRADER_MAX_USD_PER_MARKET', '30')}",
+        f"MAX_BUYS_PER_MARKET: {env('COPY_TRADER_MAX_BUYS_PER_MARKET', '2')}",
+        f"{E['refresh']} FETCH_INTERVAL: {env('COPY_TRADER_FETCH_INTERVAL', '0.5')} s",
+        f"REDEEM_INTERVAL: {env('COPY_TRADER_REDEEM_INTERVAL_SECONDS', '900')} s",
+        f"PREVIEW_MODE: {env('COPY_TRADER_PREVIEW_MODE', 'false')}",
+        f"ACTIVITY_LIMIT: {env('COPY_TRADER_ACTIVITY_LIMIT', '200')}",
+        "",
+        f"_Variables in .env (COPY_TRADER_*)_",
+    ]
+    return "\n".join(lines)
+
+
+# --- Teclados ---
+def main_keyboard():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{E['chart']} Summary", callback_data="act"), InlineKeyboardButton(f"{E['list']} Pos", callback_data="pos")],
+        [InlineKeyboardButton(f"{E['bot']} Bots", callback_data="bots")],
+    ])
+
+
+def bots_keyboard():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{E['fire']} place_45", callback_data="bot_place45"), InlineKeyboardButton(f"{E['fire']} copy_trader", callback_data="bot_copy")],
+        [InlineKeyboardButton(f"{E['money']} Redeem", callback_data="redeem_menu")],
+        [InlineKeyboardButton(f"{E['back']} Back", callback_data="back")],
+    ])
+
+
+def redeem_submenu_keyboard():
+    """Dentro de Redeem: Relayer (gasless) u Onchain (pagas gas POL)."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⛽ Relayer", callback_data="redeem_relayer"), InlineKeyboardButton("🔗 Onchain", callback_data="redeem_onchain")],
+        [InlineKeyboardButton(f"{E['back']} Back", callback_data="bots")],
+    ])
+
+
+def _restart_script_by_pid(script_name: str, pid_file: Path, script_path: str) -> tuple[bool, str]:
+    """If running standalone: kill process from pid_file (if any), spawn new process. Return (ok, msg)."""
+    try:
+        if pid_file.exists():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                os.kill(pid, signal.SIGTERM)
+                time.sleep(0.5)
+            except (ValueError, ProcessLookupError, OSError) as e:
+                log.debug("Kill %s: %s", script_name, e)
+        env = os.environ.copy()
+        subprocess.Popen(
+            [sys.executable, script_path],
+            cwd=PROJECT_ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        )
+        return True, f"{script_name} restarted."
+    except Exception as e:
+        log.warning("Restart %s: %s", script_name, e)
+        return False, str(e)
+
+
+def _is_bot_paused(bot_id: str) -> bool:
+    if bot_id == "place45":
+        return PAUSE_PLACE_45_FILE.exists()
+    if bot_id == "copy":
+        return PAUSE_COPY_TRADER_FILE.exists()
+    return False
+
+
+def place45_keyboard():
+    """place_45: Restart place_45, Pause/Resume, Restart Telegram bot."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    paused = _is_bot_paused("place45")
+    pause_btn = InlineKeyboardButton(f"⏸ Resume", callback_data="resume_place45") if paused else InlineKeyboardButton(f"⏸ Pause", callback_data="pause_place45")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{E['play']} Restart place_45", callback_data="restart_place45"), pause_btn],
+        [InlineKeyboardButton(f"{E['refresh']} Restart Telegram bot", callback_data="restart_telegram")],
+        [InlineKeyboardButton(f"{E['back']} Back", callback_data="bots")],
+    ])
+
+
+def bot_detail_keyboard(bot_id: str):
+    """bot_id = place45 | copy. place45 uses place45_keyboard; copy has Restart, Pause/Resume, Parameters."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    if bot_id == "place45":
+        return place45_keyboard()
+    paused = _is_bot_paused(bot_id)
+    pause_btn = InlineKeyboardButton(f"⏸ Resume", callback_data=f"resume_{bot_id}") if paused else InlineKeyboardButton(f"⏸ Pause", callback_data=f"pause_{bot_id}")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{E['play']} Restart", callback_data=f"restart_{bot_id}"), pause_btn],
+        [InlineKeyboardButton(f"{E['settings']} Parameters", callback_data=f"params_{bot_id}"), InlineKeyboardButton(f"{E['back']} Back", callback_data="bots")],
+    ])
+
+
+async def start(update, context):
+    from telegram import Update
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    allowed = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip()
+    if allowed and chat_id is not None and str(chat_id) not in [x.strip() for x in allowed.split(",") if x.strip()]:
+        await update.message.reply_text(f"{E['warn']} Not authorized.")
+        return
+    try:
+        text = await build_dashboard_text_async()
+    except Exception as e:
+        log.exception("dashboard on start")
+        text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
+    await update.message.reply_text(text, reply_markup=main_keyboard(), parse_mode="Markdown")
+
+
+async def button(update, context):
+    from telegram import Update
+    from telegram.error import BadRequest
+    query = update.callback_query
+    try:
+        await query.answer()
+    except BadRequest as e:
+        if "too old" in str(e).lower() or "invalid" in str(e).lower():
+            return
+        raise
+
+    data = query.data or ""
+    if data == "act":
+        try:
+            text = await build_dashboard_text_async()
+        except Exception as e:
+            log.exception("dashboard")
+            text = f"{E['warn']} Error: {_escape_md(str(e))}"
+        await query.edit_message_text(text=text, reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+
+    if data == "pos":
+        try:
+            wallet = get_wallet_address()
+            positions = await fetch_positions(wallet)
+            text = await build_positions_text_async(positions)
+            reply_markup = positions_keyboard(positions) if positions else main_keyboard()
+        except Exception as e:
+            log.exception("positions")
+            text = f"{E['warn']} Error: {e}"
+            reply_markup = main_keyboard()
+        try:
+            await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=None)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                raise
+        return
+
+    if data.startswith("sellpos_"):
+        try:
+            idx_str = data.replace("sellpos_", "").strip()
+            idx = int(idx_str)
+        except ValueError:
+            await query.answer("Invalid position", show_alert=True)
+            return
+        await query.answer()
+        wallet = get_wallet_address()
+        positions = await fetch_positions(wallet)
+        if idx < 0 or idx >= len(positions):
+            await query.edit_message_text(
+                text=f"{E['warn']} Position #{idx + 1} not found.",
+                reply_markup=main_keyboard(),
+                parse_mode=None,
+            )
+            return
+        p = positions[idx]
+        asset_id = str(p.get("assetId") or p.get("asset") or "").strip()
+        size = _safe_float(p.get("size"), 0)
+        slug = (p.get("title") or p.get("slug") or "?")[:30]
+        if not asset_id or size < 0.5:
+            await query.edit_message_text(
+                text=f"{E['warn']} Cannot sell: invalid asset or size.",
+                reply_markup=main_keyboard(),
+                parse_mode=None,
+            )
+            return
+        await query.edit_message_text(
+            text=f"{E['refresh']} Selling #{idx + 1} {slug}…",
+            reply_markup=positions_keyboard(positions),
+            parse_mode=None,
+        )
+        try:
+            client = _init_clob_client()
+            ok, msg = await asyncio.to_thread(_sell_at_bid, client, asset_id, size, slug)
+        except Exception as e:
+            ok, msg = False, str(e)[:100]
+        if ok:
+            try:
+                positions = await fetch_positions(wallet)
+                text = await build_positions_text_async(positions)
+                reply_markup = positions_keyboard(positions) if positions else main_keyboard()
+            except Exception:
+                text = f"{E['check']} SELL OK.\n\n{msg}"
+                reply_markup = main_keyboard()
+            await query.edit_message_text(text=f"{E['check']} SELL OK\n\n{msg}\n\n{text}", reply_markup=reply_markup, parse_mode=None)
+        else:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+            await query.edit_message_text(
+                text=f"{E['warn']} **SELL failed**\n\n{_escape_md(msg)}\n\n{E['list']} Tap Back to see positions again.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"{E['back']} Back", callback_data="pos")]]),
+                parse_mode="Markdown",
+            )
+        return
+
+    if data == "bots":
+        await query.edit_message_text(
+            text=f"{E['bot']} **Bots**\n\n{E['fire']} Choose a bot:",
+            reply_markup=bots_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "back":
+        try:
+            text = await build_dashboard_text_async()
+        except Exception as e:
+            log.exception("dashboard on back")
+            text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
+        await query.edit_message_text(text=text, reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+
+    if data == "bot_place45":
+        await query.edit_message_text(
+            text=f"{E['fire']} **place_45**\n\n{E['market']} BTC 15m @ 45c. Restart place_45 · Pause/Resume · Restart Telegram bot.",
+            reply_markup=bot_detail_keyboard("place45"),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "restart_telegram":
+        # Cooldown: evita bucle si Telegram reenvía el callback al nuevo proceso o el usuario repite clic
+        now_ts = time.time()
+        try:
+            if TELEGRAM_RESTART_COOLDOWN_FILE.exists():
+                t = float(TELEGRAM_RESTART_COOLDOWN_FILE.read_text(encoding="utf-8").strip())
+                if (now_ts - t) < TELEGRAM_RESTART_COOLDOWN_SECONDS:
+                    wait = int(TELEGRAM_RESTART_COOLDOWN_SECONDS - (now_ts - t))
+                    await query.answer(
+                        f"{E['warn']} Please wait {wait} s before restarting again.",
+                        show_alert=True,
+                    )
+                    return
+        except Exception:
+            pass
+
+        await query.answer(f"{E['refresh']} Restarting Telegram bot…", show_alert=True)
+        DATA_DIR.mkdir(exist_ok=True)
+        TELEGRAM_RESTART_COOLDOWN_FILE.write_text(str(now_ts), encoding="utf-8")
+
+        async def _restart_telegram():
+            await asyncio.sleep(1.5)
+            # Bajo run_telegram_bot_loop: no spawn; solo salir y el loop relanza (evita 2 procesos y bucles)
+            under_loop = os.getenv("TELEGRAM_BOT_UNDER_LOOP", "").strip().lower() in ("1", "true", "yes")
+            under_run_all = os.getenv("TELEGRAM_BOT_UNDER_RUN_ALL", "").strip().lower() in ("1", "true", "yes")
+            if under_loop:
+                log.info("Restart under loop: stopping (loop will relaunch).")
+                await context.application.stop()
+                return
+            if not under_run_all:
+                try:
+                    script_path = os.path.join(PROJECT_ROOT, "scripts", "telegram_bot.py")
+                    env = os.environ.copy()
+                    env.pop("TELEGRAM_BOT_UNDER_RUN_ALL", None)
+                    env.pop("TELEGRAM_BOT_UNDER_LOOP", None)
+                    # El proceso nuevo espera antes de getUpdates para que este proceso suelte la API (evita 409 Conflict)
+                    env["TELEGRAM_BOT_START_DELAY"] = "8"
+                    subprocess.Popen(
+                        [sys.executable, script_path],
+                        cwd=PROJECT_ROOT,
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                    )
+                except Exception as e:
+                    log.warning("Could not spawn new Telegram bot: %s", e)
+            await context.application.stop()
+            # Salida forzada para liberar getUpdates de inmediato y que el proceso nuevo no reciba 409 Conflict
+            if not under_run_all:
+                os._exit(0)
+
+        asyncio.create_task(_restart_telegram())
+        return
+    if data == "bot_copy":
+        await query.edit_message_text(
+            text=f"{E['fire']} **copy_trader**\n\n{E['market']} Copies trades. Restart & Parameters.",
+            reply_markup=bot_detail_keyboard("copy"),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "params_place45":
+        text = get_place_45_params()
+        # Params tienen nombres con _ y * (COPY_TRADER_*); sin Markdown para evitar parse error
+        await query.edit_message_text(text=text, reply_markup=bot_detail_keyboard("place45"), parse_mode=None)
+        return
+    if data == "params_copy":
+        text = get_copy_trader_params()
+        await query.edit_message_text(text=text, reply_markup=bot_detail_keyboard("copy"), parse_mode=None)
+        return
+
+    if data == "restart_place45":
+        await query.answer()
+        try:
+            DATA_DIR.mkdir(exist_ok=True)
+            RESTART_REQUEST_FILE.write_text("place_45", encoding="utf-8")
+            under_run_all = os.getenv("TELEGRAM_BOT_UNDER_RUN_ALL", "").strip().lower() in ("1", "true", "yes")
+            if under_run_all:
+                alert = f"{E['check']} **place_45:** Restart requested. run_all will restart it in a few seconds."
+            else:
+                script_path = os.path.join(PROJECT_ROOT, "scripts", "place_45.py")
+                ok, msg = _restart_script_by_pid("place_45", PLACE_45_PID_FILE, script_path)
+                alert = f"{E['check']} **place_45:** {msg}" if ok else f"{E['warn']} **place_45:** {_escape_md(msg)}"
+        except Exception as e:
+            log.exception("restart_place45")
+            alert = f"{E['warn']} **place_45:** Error — {_escape_md(str(e))}"
+        try:
+            summary = await build_dashboard_text_async()
+        except Exception:
+            summary = f"{E['chart']} **Dashboard**"
+        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+    if data == "restart_copy":
+        await query.answer()
+        try:
+            DATA_DIR.mkdir(exist_ok=True)
+            RESTART_REQUEST_FILE.write_text("copy_trader", encoding="utf-8")
+            under_run_all = os.getenv("TELEGRAM_BOT_UNDER_RUN_ALL", "").strip().lower() in ("1", "true", "yes")
+            if under_run_all:
+                alert = f"{E['check']} **copy_trader:** Restart requested. run_all will restart it in a few seconds."
+            else:
+                script_path = os.path.join(PROJECT_ROOT, "scripts", "copy_trader.py")
+                ok, msg = _restart_script_by_pid("copy_trader", COPY_TRADER_PID_FILE, script_path)
+                alert = f"{E['check']} **copy_trader:** {msg}" if ok else f"{E['warn']} **copy_trader:** {_escape_md(msg)}"
+        except Exception as e:
+            log.exception("restart_copy")
+            alert = f"{E['warn']} **copy_trader:** Error — {_escape_md(str(e))}"
+        try:
+            summary = await build_dashboard_text_async()
+        except Exception:
+            summary = f"{E['chart']} **Dashboard**"
+        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+
+    if data == "pause_place45":
+        await query.answer()
+        try:
+            DATA_DIR.mkdir(exist_ok=True)
+            PAUSE_PLACE_45_FILE.write_text("1", encoding="utf-8")
+            alert = f"{E['check']} **place_45** paused."
+        except Exception as e:
+            alert = f"{E['warn']} **place_45** pause error: {_escape_md(str(e))}"
+        try:
+            summary = await build_dashboard_text_async()
+        except Exception:
+            summary = f"{E['chart']} **Dashboard**"
+        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+    if data == "resume_place45":
+        await query.answer()
+        try:
+            if PAUSE_PLACE_45_FILE.exists():
+                PAUSE_PLACE_45_FILE.unlink()
+            alert = f"{E['check']} **place_45** resumed."
+        except Exception as e:
+            alert = f"{E['warn']} **place_45** resume error: {_escape_md(str(e))}"
+        try:
+            summary = await build_dashboard_text_async()
+        except Exception:
+            summary = f"{E['chart']} **Dashboard**"
+        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+    if data == "pause_copy":
+        await query.answer()
+        try:
+            DATA_DIR.mkdir(exist_ok=True)
+            PAUSE_COPY_TRADER_FILE.write_text("1", encoding="utf-8")
+            alert = f"{E['check']} **copy_trader** paused."
+        except Exception as e:
+            alert = f"{E['warn']} **copy_trader** pause error: {_escape_md(str(e))}"
+        try:
+            summary = await build_dashboard_text_async()
+        except Exception:
+            summary = f"{E['chart']} **Dashboard**"
+        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+    if data == "resume_copy":
+        await query.answer()
+        try:
+            if PAUSE_COPY_TRADER_FILE.exists():
+                PAUSE_COPY_TRADER_FILE.unlink()
+            alert = f"{E['check']} **copy_trader** resumed."
+        except Exception as e:
+            alert = f"{E['warn']} **copy_trader** resume error: {_escape_md(str(e))}"
+        try:
+            summary = await build_dashboard_text_async()
+        except Exception:
+            summary = f"{E['chart']} **Dashboard**"
+        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        return
+
+    if data == "redeem_menu":
+        await query.answer()
+        # Sin guion bajo en "place 45" para evitar "Can't parse entities" (Markdown interpreta _ como cursiva)
+        await query.edit_message_text(
+            text=f"{E['money']} **Redeem**\n\nElige método:\n• **Relayer**: gasless (como place 45).\n• **Onchain**: pagas gas en POL.",
+            reply_markup=redeem_submenu_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
+    async def _run_redeem_and_respond(script_path: str, args: list, label: str):
+        await query.edit_message_text(
+            text=f"{E['money']} **Redeem {label}**\n\n{E['refresh']} In progress… This may take up to 2 minutes.",
+            reply_markup=redeem_submenu_keyboard(),
+            parse_mode="Markdown",
+        )
+        try:
+            proc = await asyncio.to_thread(
+                lambda: subprocess.run(
+                    [sys.executable, script_path] + args,
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            )
+            out = (proc.stdout or "").strip() or ""
+            err = (proc.stderr or "").strip()
+            try:
+                summary = await build_dashboard_text_async()
+            except Exception as e:
+                summary = f"{E['chart']} **Dashboard**\n\n{E['warn']} Could not refresh: {_escape_md(str(e))}"
+            if proc.returncode == 0:
+                alert = f"{E['check']} **Redeem {label} finished successfully.**"
+                if out:
+                    alert += f"\n_{_escape_md(out[:200])}_" if len(out) <= 200 else f"\n_{_escape_md(out[:197])}…_"
+            else:
+                alert = f"{E['warn']} **Redeem {label} failed** (code {proc.returncode})."
+                short = (err or out).strip()[:150]
+                if short:
+                    alert += f"\n_{_escape_md(short)}_"
+            await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=bots_keyboard(), parse_mode="Markdown")
+        except subprocess.TimeoutExpired:
+            try:
+                summary = await build_dashboard_text_async()
+            except Exception:
+                summary = f"{E['chart']} **Dashboard**"
+            await query.edit_message_text(
+                text=f"{E['warn']} **Redeem timeout** (2 min). Check logs.\n\n{summary}",
+                reply_markup=bots_keyboard(),
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            log.exception("redeem_%s", label.lower())
+            try:
+                summary = await build_dashboard_text_async()
+            except Exception:
+                summary = f"{E['chart']} **Dashboard**"
+            await query.edit_message_text(
+                text=f"{E['warn']} **Redeem error:** {_escape_md(str(e))}\n\n{summary}",
+                reply_markup=bots_keyboard(),
+                parse_mode="Markdown",
+            )
+
+    if data == "redeem_relayer":
+        await query.answer()
+        redeem_script = os.path.join(PROJECT_ROOT, "scripts", "redeem_manual.py")
+        await _run_redeem_and_respond(redeem_script, [], "Relayer")
+        return
+
+    if data == "redeem_onchain":
+        await query.answer()
+        onchain_script = os.path.join(PROJECT_ROOT, "scripts", "redeem_manual_onchain.py")
+        await _run_redeem_and_respond(onchain_script, ["--all"], "Onchain")
+        return
+
+
+def main():
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        log.error("Missing TELEGRAM_BOT_TOKEN in .env (create a bot with @BotFather)")
+        sys.exit(1)
+
+    # Tras "Restart Telegram bot" el proceso anterior spawnea este y se apaga; esperar evita 409 Conflict (dos getUpdates)
+    start_delay = os.getenv("TELEGRAM_BOT_START_DELAY", "").strip()
+    if start_delay:
+        try:
+            secs = int(start_delay)
+            if secs > 0:
+                log.info("Waiting %s s for previous instance to release Telegram API…", secs)
+                time.sleep(secs)
+        except ValueError:
+            pass
+
+    from telegram import Update
+    from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+    async def error_handler(update, context):
+        if context.error:
+            err_str = str(context.error)
+            if "not modified" in err_str.lower():
+                return
+            log.warning("Telegram: %s", context.error)
+
+    try:
+        app = Application.builder().token(token).build()
+        app.add_handler(CommandHandler("start", start))
+        app.add_handler(CallbackQueryHandler(button))
+        app.add_error_handler(error_handler)
+
+        log.info("Telegram bot active. Send /start in Telegram.")
+        # drop_pending_updates=True: no procesar updates viejos al arrancar (evita bucles de reinicio)
+        app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    except KeyboardInterrupt:
+        log.info("Telegram bot stopped (Ctrl+C).")
+    except Exception as e:
+        log.exception("Telegram bot failed: %s", e)
+        sys.exit(1)
+    finally:
+        log.info("Telegram bot exited.")
+
+
+if __name__ == "__main__":
+    main()

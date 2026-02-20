@@ -67,9 +67,9 @@ def get_btc_15m_token_ids():
 
 
 def main():
-    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}{'=' * 55}{C.X}")
     print(f"{C.B}  REPORTE DE GANANCIAS (estimado desde trades CLOB){C.X}")
-    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}{'=' * 55}{C.X}")
 
     client = init_clob_client()
     if not client:
@@ -126,11 +126,11 @@ def main():
         pnl_btc_color = C.G if pnl_btc >= 0 else C.R
         print(f"  P&L BTC 15m:       {pnl_btc_color}${pnl_btc:,.2f}{C.X}")
 
-    print(f"\n{C.B}{'═' * 55}{C.X}")
+    print(f"\n{C.B}{'=' * 55}{C.X}")
     print(f"{C.Y}NOTA:{C.X} Este P&L es de trades compra/venta en el CLOB.")
     print("Las REDENCIONES (cobrar $1 por share ganador) no aparecen aquí.")
     print("Revisa polymarket.com > Profile para el total.")
-    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}{'=' * 55}{C.X}")
 
 
 if __name__ == "__main__":

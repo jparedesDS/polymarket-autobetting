@@ -36,9 +36,9 @@ def init_clob_client():
 
 
 def main():
-    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}{'=' * 55}{C.X}")
     print(f"{C.B}  VERIFICACIÓN POLYMARKET{C.X}")
-    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}{'=' * 55}{C.X}")
 
     client = init_clob_client()
     if not client:
@@ -102,9 +102,9 @@ def main():
     except Exception as e:
         print(f"\n4. BALANCE: ERROR - {e}")
 
-    print(f"\n{C.B}{'═' * 55}{C.X}")
+    print(f"\n{C.B}{'=' * 55}{C.X}")
     print(f"{C.Y}IMPORTANTE:{C.X} ¿Por qué no ves movimiento en MetaMask?")
-    print(f"{C.B}{'═' * 55}{C.X}")
+    print(f"{C.B}{'=' * 55}{C.X}")
     print("""
 - Las ORDENES se colocan OFF-CHAIN (no generan tx en MetaMask).
 - MetaMask solo muestra movimiento cuando:

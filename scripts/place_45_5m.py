@@ -9,7 +9,9 @@ import asyncio
 import json
 import logging
 import os
+import re as _re_mod
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -23,6 +25,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from src.bot.colores import C
 from src.bot.ws_book_feed import WSBookFeed
+from src.polygon_rpc import get_polygon_w3
 
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
@@ -61,15 +64,45 @@ SESSION_STATS = {
     "orders_failed": 0,
     "bail_outs": 0,
     "redemptions": 0,
+    "redeem_failed": 0,
     "total_cost_estimate": 0.0,
     "total_gain_estimate": 0.0,
     "errors": [],
 }
 
+redeem_r_requested = False
+
+
+def _start_redeem_r_listener():
+    global redeem_r_requested
+    if not sys.stdin.isatty():
+        return
+    def _thread():
+        global redeem_r_requested
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    time.sleep(0.25)
+                    if msvcrt.kbhit() and msvcrt.getch() in (b"r", b"R"):
+                        redeem_r_requested = True
+                else:
+                    try:
+                        line = input()
+                        if line.strip().lower() == "r":
+                            redeem_r_requested = True
+                    except (EOFError, KeyboardInterrupt):
+                        break
+            except Exception:
+                break
+    t = threading.Thread(target=_thread, daemon=True)
+    t.start()
+
+
 # --- Config: mercados 5 min ---
 MARKET_INTERVAL = 300  # 5 min
 SLUG_PREFIX = "btc-updown-5m"
-TOTAL_BUDGET = 70
+TOTAL_BUDGET = 50
 RESERVE_PCT = 0.20
 MAX_MARKETS_EXPOSURE = 3  # más mercados simultáneos (resuelven en 5 min)
 PCT_UP = 0.50
@@ -77,27 +110,133 @@ PCT_DOWN = 0.50
 PRICE = 0.45
 
 USABLE_BUDGET = TOTAL_BUDGET * (1 - RESERVE_PCT)
-BUDGET_PER_MARKET = USABLE_BUDGET / MAX_MARKETS_EXPOSURE
+BUDGET_PER_MARKET = 10  # Puede ser sobreescrito por Kelly si KELLY_ENABLED=true
 SHARES_UP = max(1, int((BUDGET_PER_MARKET * PCT_UP) / PRICE))
 SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
+
+# --- Kelly Criterion ---
+# f* = KELLY_FRACTION (fracción del bankroll MetaMask por mercado).
+# Para 5m: más mercados simultáneos → usar fracción menor que 15m.
+# Recomendado: 0.05–0.08 (5–8%) con MAX_MARKETS_EXPOSURE=3 → exposición total 15–24%.
+KELLY_ENABLED  = os.getenv("PLACE_45_5M_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")
+KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_5M_KELLY_FRACTION", "0.07"))))
 BAIL_PRICE = 0.72
 GAMMA_URL = "https://gamma-api.polymarket.com"
+DATA_API = "https://data-api.polymarket.com"
+POSITIONS_URL = f"{DATA_API}/positions"
+DATA_API_HTTP_TIMEOUT = 10.0
 REF_EPOCH = 1771268400  # epoch anchor (alineado a 5 min)
 CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
 USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
-POLYGON_RPC = "https://polygon-rpc.com"
+# Máx. redeems por pasada (1 redeem = 1 tx). Con 100 tx/día: ej. 5. 0 = sin límite
+MAX_REDEEMS_PER_RUN = max(0, int(os.getenv("PLACE_45_5M_MAX_REDEEMS_PER_RUN", "0") or 0))
+# Delay entre cada redeem en la misma pasada (evitar 429: relayer 25/min). 0 = desactivado. Recomendado 3.
+RELAYER_DELAY_BETWEEN_REDEEMS = max(0.0, float(os.getenv("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", "0") or 0))
+# Segundos entre ciclos del bucle (como place_45). Máx. velocidad: 0.25.
+LOOP_INTERVAL_SECONDS = max(0.25, float(os.getenv("PLACE_45_5M_LOOP_INTERVAL_SECONDS", "0.25") or 0.25))
+# Segundos entre cada consulta al relayer por estado del redeem.
+REDEEM_STATUS_POLL_INTERVAL = max(1.0, min(10.0, float(os.getenv("PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL", "2") or 2)))
+# Timeout HTTP Gamma API.
+GAMMA_HTTP_TIMEOUT = max(5, min(30, int(os.getenv("PLACE_45_5M_GAMMA_HTTP_TIMEOUT", "10") or 10)))
+# Si el relayer devuelve 429, on-chain y no relayer hasta pasado este cooldown (1 h por defecto).
+AUTO_ONCHAIN_ON_429 = os.getenv("PLACE_45_5M_AUTO_ONCHAIN_ON_429", "true").strip().lower() in ("true", "1", "yes")
+REDEEM_ONCHAIN_COOLDOWN_SECONDS = max(0, int(os.getenv("PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS", "3600") or 3600))
+_use_onchain_next_redeem_pass = False
+_onchain_until_ts = 0.0
+# Reserva en wallet: no operar si el balance quedaría por debajo ($50 por defecto).
+MIN_WALLET_RESERVE = max(1.0, min(1000.0, float(os.getenv("PLACE_45_5M_MIN_WALLET_RESERVE", "50") or 50)))
+
+
+def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
+    """Calcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN con Kelly empírico (5m).
+
+    Para mercados 5m con MAX_MARKETS_EXPOSURE=3, se recomienda f* menor (0.07 = 7%)
+    para que la exposición total sea 3 × 7% = 21% del bankroll.
+    """
+    if not KELLY_ENABLED or usdc_balance <= 0:
+        return (BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN)
+
+    raw_budget  = usdc_balance * KELLY_FRACTION
+    budget      = max(2.0, min(float(TOTAL_BUDGET), raw_budget))
+    budget      = round(budget, 2)
+    shares_up   = max(1, int((budget * PCT_UP)   / PRICE))
+    shares_down = max(1, int((budget * PCT_DOWN) / PRICE))
+
+    edge_pct    = ((1.0 - PRICE * 2) / (PRICE * 2)) * 100
+    total_exp   = budget * MAX_MARKETS_EXPOSURE
+    total_pct   = (total_exp / usdc_balance) * 100 if usdc_balance > 0 else 0
+
+    log.info("%s── Kelly 5m ──────────────────────────────────────────%s", C.B, C.X)
+    log.info(" Bankroll MetaMask : $%.2f USDC.e", usdc_balance)
+    log.info(" Kelly f*          : %.0f%% por mercado  (env: PLACE_45_5M_KELLY_FRACTION)", KELLY_FRACTION * 100)
+    log.info(" Budget/mercado    : $%.2f  (= $%.2f × %.0f%%)", budget, usdc_balance, KELLY_FRACTION * 100)
+    log.info(" Exposición total  : $%.2f  (%.0f%% bankroll, %d mercados máx)",
+             total_exp, total_pct, MAX_MARKETS_EXPOSURE)
+    log.info(" Shares UP/DN      : %d + %d @ $%.2f", shares_up, shares_down, PRICE)
+    log.info(" Edge esperado     : +%.1f%% si ambos lados se llenan a 0.45", edge_pct)
+    log.info("%s─────────────────────────────────────────────────────%s", C.B, C.X)
+
+    return (budget, shares_up, shares_down)
+
+
+def get_collateral_balance_allowance(client) -> tuple[float, float]:
+    """Saldo y allowance USDC en el CLOB. (balance_usd, allowance_usd)."""
+    try:
+        from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
+        bal = client.get_balance_allowance(
+            BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=0)
+        )
+        b = int(bal.get("balance", "0")) / 1e6
+        a = int(bal.get("allowance", "0")) / 1e6
+        return (b, a)
+    except Exception:
+        return (-1.0, -1.0)
 
 
 def get_usdc_balance(wallet_address: str) -> float:
     """Obtiene saldo USDC.e en Polygon para la wallet (MetaMask EOA)."""
     try:
         from web3 import Web3
-        w3 = Web3(Web3.HTTPProvider(POLYGON_RPC))
+        w3 = get_polygon_w3()
         data = "0x70a08231" + wallet_address[2:].zfill(64)
         result = w3.eth.call({"to": Web3.to_checksum_address(USDC_ADDRESS), "data": data})
         return int(result.hex(), 16) / 1e6
     except Exception:
         return -1.0
+
+
+async def fetch_positions(wallet: str) -> list:
+    """Obtener posiciones de la wallet desde Data API."""
+    if not wallet:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=DATA_API_HTTP_TIMEOUT) as c:
+            r = await c.get(POSITIONS_URL, params={"user": wallet})
+            r.raise_for_status()
+            data = r.json()
+            return data if isinstance(data, list) else []
+    except Exception as e:
+        log.debug("fetch_positions: %s", e)
+        return []
+
+
+def _ask_depth_at(ws_feed, token_id: str, max_price: float) -> float:
+    """Suma el volumen total de asks a precio <= max_price en el WS book.
+
+    Devuelve -1.0 si el book está stale/no disponible (no hay datos WS).
+    Usado para comprobar liquidez antes de colocar la orden.
+    """
+    book = ws_feed.get_book(token_id)
+    if book is None:
+        return -1.0
+    try:
+        return sum(
+            float(a["size"])
+            for a in book.get("asks", [])
+            if float(a.get("price", "99")) <= max_price
+        )
+    except (ValueError, TypeError):
+        return 0.0
 
 
 def next_market_timestamps(now_ts: int) -> list[int]:
@@ -110,7 +249,7 @@ def next_market_timestamps(now_ts: int) -> list[int]:
 
 async def get_market_info(slug: str) -> dict:
     """Fetch market info from gamma API."""
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
         r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
         r.raise_for_status()
         data = r.json()
@@ -147,7 +286,7 @@ def init_clob_client():
         creds = ApiCreds(api_key=api_key, api_secret=api_secret, api_passphrase=passphrase)
     else:
         creds = client.derive_api_key()
-        log.info("Derived API creds from private key")
+        log.info("%sAPI credentials derived%s", C.B, C.X)
     client.set_api_creds(creds)
     return client
 
@@ -161,7 +300,7 @@ def init_relayer():
     bs = os.getenv("POLYMARKET_BUILDER_SECRET", "")
     bp = os.getenv("POLYMARKET_BUILDER_PASSPHRASE", "")
     if not (bk and bs and bp):
-        log.warning("No builder creds — auto-redeem disabled")
+        log.warning("%sNo builder credentials — auto-redeem disabled%s", C.Y, C.X)
         return None
     builder_config = BuilderConfig(
         local_builder_creds=BuilderApiKeyCreds(key=bk, secret=bs, passphrase=bp)
@@ -195,17 +334,63 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
             cost = shares * price
             SESSION_STATS["orders_placed"] += 1
             SESSION_STATS["total_cost_estimate"] += cost
-            log.info(" %s[COMPRA]%s %s %.0f @ %.2f [%s] coste=$%.2f", C.G, C.X, side_label, shares, price, oid[:12], cost)
+            log.info(" %s[BUY]%s %s %.0f @ %.2f [%s] cost=$%.2f", C.G, C.X, side_label, shares, price, oid[:12], cost)
             return oid
         else:
             SESSION_STATS["orders_failed"] += 1
             SESSION_STATS["errors"].append({"type": "no_order_id", "side": side_label, "result": str(result)[:200]})
-            log.warning(" %s no order ID: %s", side_label, result)
+            log.warning(" %s[BUY]%s %s — no order ID", C.G, C.X, side_label)
     except Exception as e:
         SESSION_STATS["orders_failed"] += 1
         SESSION_STATS["errors"].append({"type": "place_order", "side": side_label, "error": f"{type(e).__name__}: {e}"})
-        log.error(" %s order failed: %s", side_label, e)
+        log.error(" %s[BUY FAILED]%s %s", C.G, C.X, side_label)
     return None
+
+
+def _sell_error_hint(e: Exception) -> str:
+    """Mensaje claro para errores de venta (400, 429, allowance CTF, etc.)."""
+    err_str = str(e).lower()
+    code = getattr(e, "status_code", None)
+    raw = getattr(e, "error_message", None)
+    if isinstance(raw, dict):
+        msg = raw.get("error") or raw.get("message") or raw.get("msg") or ""
+    else:
+        msg = (raw or getattr(e, "message", None) or str(e)) or ""
+    msg = (msg or str(e)).strip()[:80]
+    if "not enough balance" in err_str or ("allowance" in err_str and "400" in err_str):
+        return ("400: sin allowance CTF para vender — "
+                "ejecuta: python scripts/approve_allowance.py  "
+                "(CTF.setApprovalForAll necesario para bail-out/SELL)")
+    if code == 400 or "400" in str(e):
+        return "400: venta rechazada — mercado cerrado, tamaño mínimo o book cambiado"
+    if code == 429 or "429" in str(e):
+        return "429: rate limit — demasiadas operaciones; reintentar más tarde"
+    if msg and "Response" not in str(e):
+        return msg
+    return "venta rechazada — revisar mercado o book"
+
+
+def check_ctf_allowance(wallet_address: str) -> bool:
+    """Verifica on-chain si el Exchange tiene CTF.setApprovalForAll para esta wallet.
+    Necesario para SELL / bail-out. Devuelve True si aprobado, False si no.
+    Ejecutar approve_allowance.py si devuelve False.
+    """
+    _EXCHANGE = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
+    _CTF_ABI  = [{"name": "isApprovedForAll", "type": "function",
+                  "inputs": [{"name": "account",  "type": "address"},
+                              {"name": "operator", "type": "address"}],
+                  "outputs": [{"type": "bool"}], "stateMutability": "view"}]
+    try:
+        from web3 import Web3
+        from src.polygon_rpc import get_polygon_w3
+        w3  = get_polygon_w3(timeout=8)
+        ctf = w3.eth.contract(address=Web3.to_checksum_address(CTF_ADDRESS), abi=_CTF_ABI)
+        return ctf.functions.isApprovedForAll(
+            Web3.to_checksum_address(wallet_address),
+            Web3.to_checksum_address(_EXCHANGE),
+        ).call()
+    except Exception:
+        return True  # Si no podemos verificar, asumimos OK
 
 
 def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
@@ -216,20 +401,18 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
     try:
         book = client.get_order_book(token_id)
         if shares < 0.5:
-            log.warning(" %s[VENTA]%s %s — shares insuficientes (%.4f)", C.R, C.X, side_label, shares)
+            log.warning(" %s[SELL]%s %s — insufficient shares", C.R, C.X, side_label)
             return None
         if not book.bids:
             SESSION_STATS["errors"].append({"type": "sell_no_bids", "side": side_label})
-            log.warning(" %s[VENTA]%s %s — sin bids donde vender", C.R, C.X, side_label)
+            log.warning(" %s[SELL]%s %s — no bids", C.R, C.X, side_label)
             return None
         best_bid = float(book.bids[0].price)
         if best_bid <= 0:
-            log.warning(" %s[VENTA]%s %s — bid inválido (%.4f)", C.R, C.X, side_label, best_bid)
+            log.warning(" %s[SELL]%s %s — invalid bid", C.R, C.X, side_label)
             return None
         pnl_est = (best_bid - PRICE) * shares
-        log.info(" %s[VENTA]%s %s %.0f @ %.2f (mejor bid)", C.R, C.X, side_label, shares, best_bid)
-        log.info(" %s  └─ Precio recibido: $%.2f/unidad | Ingreso: $%.2f | Est. PnL: $%.2f%s",
-                 C.M, best_bid, best_bid * shares, pnl_est, C.X)
+        log.info(" %s[SELL]%s %s %.0f @ %.2f (best bid) est. PnL $%.2f", C.R, C.X, side_label, shares, best_bid, pnl_est)
 
         size_int = max(1, int(round(shares)))
         order_args = OrderArgs(
@@ -244,20 +427,15 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
         oid = result.get("orderID", result.get("id", ""))
         if oid:
             SESSION_STATS["total_gain_estimate"] += pnl_est
-            log.info(" %s[VENTA colocada]%s [%s] est.PnL=$%.2f", C.R, C.X, oid[:12], pnl_est)
+            log.info(" %s[SELL placed]%s [%s] est. PnL $%.2f", C.R, C.X, oid[:12], pnl_est)
             return oid
         else:
             SESSION_STATS["errors"].append({"type": "sell_no_order_id", "side": side_label})
-            log.warning(" %s[VENTA]%s %s — sin order ID", C.R, C.X, side_label)
+            log.warning(" %s[SELL]%s %s — no order ID", C.R, C.X, side_label)
     except Exception as e:
-        err_full = (
-            getattr(e, "error_message", None)
-            or getattr(e, "message", None)
-            or (e.args[0] if e.args else None)
-            or str(e)
-        )
-        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": str(err_full)[:300]})
-        log.error(" %s[VENTA FALLIDA]%s %s — %s", C.R, C.X, side_label, err_full)
+        hint = _sell_error_hint(e)
+        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": hint[:200]})
+        log.error(" %s[SELL FAILED]%s %s — %s", C.R, C.X, side_label, hint)
     return None
 
 
@@ -271,10 +449,10 @@ def cancel_market_orders(client, token_ids: set):
                   and "id" in o]
         if to_cancel:
             client.cancel_orders(to_cancel)
-            log.info(" %sCanceladas %d orden(es)%s", C.Y, len(to_cancel), C.X)
+            log.info(" %sCancelled %d order(s)%s", C.Y, len(to_cancel), C.X)
     except Exception as e:
         SESSION_STATS["errors"].append({"type": "cancel", "error": str(e)})
-        log.error(" Error al cancelar: %s", e)
+        log.error(" Error cancelling: %s", e)
 
 
 async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
@@ -305,15 +483,13 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
         bail = False
         if dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
             SESSION_STATS["bail_outs"] += 1
-            log.info(" %s[BAIL-OUT]%s DN ask=%.2f > %.2f, DN sin fill. Vendiendo UP %.0f shares (ts=%d)",
-                     C.M, C.X, dn_ask, BAIL_PRICE, up_bal, ts)
+            log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask>%.2f)", C.M, C.X, up_bal, BAIL_PRICE)
             cancel_market_orders(client, {up_token, dn_token})
             sell_at_bid(client, up_token, up_bal, "UP")
             bail = True
         elif up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
             SESSION_STATS["bail_outs"] += 1
-            log.info(" %s[BAIL-OUT]%s UP ask=%.2f > %.2f, UP sin fill. Vendiendo DN %.0f shares (ts=%d)",
-                     C.M, C.X, up_ask, BAIL_PRICE, dn_bal, ts)
+            log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask>%.2f)", C.M, C.X, dn_bal, BAIL_PRICE)
             cancel_market_orders(client, {up_token, dn_token})
             sell_at_bid(client, dn_token, dn_bal, "DN")
             bail = True
@@ -322,8 +498,8 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
             info["bailed"] = True
 
 
-async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> bool:
-    """Redeem resolved positions via gasless relayer. Returns True on success."""
+async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> tuple[bool, str | None]:
+    """Redeem resolved positions via gasless relayer. Returns (ok, err_code); err_code '429' = rate limit."""
     from web3 import Web3
     from eth_abi import encode
     from py_builder_relayer_client.models import SafeTransaction, OperationType
@@ -349,29 +525,34 @@ async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> bool:
 
     try:
         resp = relayer.execute([tx], "Redeem positions")
-        log.info(" %s[REDEEM]%s Enviado: %s", C.C, C.X, resp.transaction_id)
+        log.info(" %s[REDEEM]%s Sent: %s", C.C, C.X, resp.transaction_id)
 
         for _ in range(20):
-            await asyncio.sleep(3)
+            await asyncio.sleep(REDEEM_STATUS_POLL_INTERVAL)
             status = relayer.get_transaction(resp.transaction_id)
             if isinstance(status, list):
                 status = status[0]
             state = status.get("state", "")
             if "CONFIRMED" in state:
-                log.info(" %s[REDEEM OK]%s Confirmado: %s", C.C, C.X, status.get("transactionHash", "")[:20])
-                return True
+                log.info(" %s[REDEEM OK]%s Confirmed", C.C, C.X)
+                return True, None
             if "FAILED" in state or "INVALID" in state:
                 err = status.get("errorMsg", "")[:80]
                 SESSION_STATS["errors"].append({"type": "redeem_failed", "error": err})
-                log.error(" %s[REDEEM FALLIDO]%s %s", C.C, C.X, err)
-                return False
+                log.error(" %s[REDEEM FAILED]%s", C.C, C.X)
+                return False, None
         SESSION_STATS["errors"].append({"type": "redeem_timeout", "error": "timeout"})
-        log.warning(" %s[REDEEM]%s Timeout — revisar manualmente", C.C, C.X)
-        return False
+        log.warning(" %s[REDEEM]%s Timeout", C.C, C.X)
+        return False, None
     except Exception as e:
-        SESSION_STATS["errors"].append({"type": "redeem", "error": str(e)})
-        log.error(" %s[REDEEM ERROR]%s %s", C.C, C.X, e)
-        return False
+        err_str = str(e)
+        SESSION_STATS["errors"].append({"type": "redeem", "error": err_str})
+        err_code = "429" if "429" in err_str or "rate limit" in err_str.lower() else None
+        if err_code:
+            log.warning(" %s[REDEEM]%s — Not possible yet, will retry (próximo ciclo on-chain si activo)", C.C, C.X)
+        else:
+            log.error(" %s[REDEEM ERROR]%s %s", C.C, C.X, err_str[:60])
+        return False, err_code
 
 
 def check_token_balance(client, token_id: str) -> float:
@@ -387,12 +568,78 @@ def check_token_balance(client, token_id: str) -> float:
 
 
 async def try_redeem_all(client, relayer, past_markets: dict):
-    """Check all past markets and redeem any with unredeemed balances."""
+    """Redeem: relayer por defecto; si 429, on-chain y no relayer hasta pasado cooldown (1 h)."""
+    global _use_onchain_next_redeem_pass, _onchain_until_ts
+
+    now_ts = time.time()
+    if _use_onchain_next_redeem_pass or now_ts < _onchain_until_ts:
+        if _use_onchain_next_redeem_pass:
+            _onchain_until_ts = now_ts + REDEEM_ONCHAIN_COOLDOWN_SECONDS
+            log.info(" %s[REDEEM]%s On-chain 1h (%.0f s) — luego relayer", C.C, C.X, REDEEM_ONCHAIN_COOLDOWN_SECONDS)
+        _use_onchain_next_redeem_pass = False
+        redeemed = []
+        redeemed_this_run = 0
+        attempted = 0
+        for ts, info in list(past_markets.items()):
+            if MAX_REDEEMS_PER_RUN and redeemed_this_run >= MAX_REDEEMS_PER_RUN:
+                break
+            if info.get("redeemed"):
+                continue
+            slug = f"{SLUG_PREFIX}-{ts}"
+            try:
+                mkt = await get_market_info(slug)
+            except Exception:
+                continue
+            info["closed"] = mkt["closed"]
+            if not mkt["closed"]:
+                continue
+            up_bal = check_token_balance(client, mkt["up_token"])
+            dn_bal = check_token_balance(client, mkt["dn_token"])
+            if up_bal <= 0 and dn_bal <= 0:
+                info["redeemed"] = True
+                continue
+            cost_est = (up_bal + dn_bal) * PRICE
+            gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
+            log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f → on-chain", C.C, C.X, mkt["title"][:50], up_bal, dn_bal, gain_est)
+            attempted += 1
+            try:
+                from src.redeem_onchain import redeem_one_market_onchain
+                loop = asyncio.get_event_loop()
+                ok_onchain, tx_hash, gas_pol = await loop.run_in_executor(
+                    None,
+                    lambda cid=mkt["conditionId"], neg=mkt.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
+                )
+                if ok_onchain:
+                    SESSION_STATS["redemptions"] += 1
+                    SESSION_STATS["total_gain_estimate"] += gain_est
+                    info["redeemed"] = True
+                    redeemed.append(ts)
+                    redeemed_this_run += 1
+                    gas_str = f" gas {gas_pol:.4f} POL" if gas_pol else ""
+                    log.info(" %s[REDEEM on-chain]%s gain=$%.2f%s (1 tx)", C.C, C.X, gain_est, gas_str)
+                else:
+                    SESSION_STATS["redeem_failed"] += 1
+                    log.warning(" [REDEEM] On-chain falló para este mercado")
+            except Exception as e:
+                SESSION_STATS["redeem_failed"] += 1
+                log.warning(" [REDEEM] On-chain error: %s", e)
+            if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
+                await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
+        if redeemed:
+            log.info(" %s[Redeemed %d market(s) on-chain]%s", C.C, len(redeemed), C.X)
+        elif attempted > 0:
+            log.info(" %s[Redeem pass (on-chain): 0 ok]%s (%d tx)", C.C, C.X, attempted)
+        return
+
     if not relayer:
         return
 
     redeemed = []
+    redeemed_this_run = 0
     for ts, info in list(past_markets.items()):
+        if MAX_REDEEMS_PER_RUN and redeemed_this_run >= MAX_REDEEMS_PER_RUN:
+            log.info(" %s[REDEEM]%s límite por pasada (%d), resto en siguiente ciclo", C.Y, C.X, MAX_REDEEMS_PER_RUN)
+            break
         if info.get("redeemed"):
             continue
 
@@ -415,49 +662,158 @@ async def try_redeem_all(client, relayer, past_markets: dict):
 
         cost_est = (up_bal + dn_bal) * PRICE
         gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
-        log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est.ganancia=$%.2f",
+        log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f",
                  C.C, C.X, mkt["title"][:50], up_bal, dn_bal, gain_est)
 
-        ok = await redeem_market(relayer, mkt["conditionId"], mkt.get("neg_risk", False))
+        ok, err_code = await redeem_market(relayer, mkt["conditionId"], mkt.get("neg_risk", False))
         if ok:
             SESSION_STATS["redemptions"] += 1
             SESSION_STATS["total_gain_estimate"] += gain_est
             info["redeemed"] = True
             redeemed.append(ts)
-            log.info(" %s[REDEEM OK]%s ganancia=$%.2f | total_est=$%.2f", C.C, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
+            redeemed_this_run += 1
+            log.info(" %s[REDEEM OK]%s gain=$%.2f | total est=$%.2f", C.C, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
+        else:
+            SESSION_STATS["redeem_failed"] += 1
+            if err_code == "429" and AUTO_ONCHAIN_ON_429:
+                _use_onchain_next_redeem_pass = True
+                log.warning(" [REDEEM] Relayer límite diario (429) — próximo ciclo redeem on-chain")
+        if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
+            await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
 
     if redeemed:
-        log.info(" %s[Redeemidos %d mercado(s)]%s", C.C, len(redeemed), C.X)
+        log.info(" %s[Redeemed %d market(s)]%s", C.C, len(redeemed), C.X)
 
 
-def _log_session_summary(wallet_address: str = ""):
-    """Escribe resumen de sesión a logs."""
-    net = SESSION_STATS["total_gain_estimate"] - SESSION_STATS["total_cost_estimate"]
-    usdc = get_usdc_balance(wallet_address) if wallet_address else -1
+SUMMARY_SEP = "======================================================="
+
+_ANSI_RE = _re_mod.compile(r'\x1b\[[0-9;]*m')
+_BOX_W   = 55   # visible chars between │ and │
+_last_summary_error_count = 0
+
+
+def _box_line(text: str) -> str:
+    """Pad text (may contain ANSI codes) to _BOX_W visible chars, then reset."""
+    vis = len(_ANSI_RE.sub('', text))
+    return text + C.X + ' ' * max(0, _BOX_W - vis)
+
+
+def _bl(text: str) -> None:
+    """Log one content line inside the summary box."""
+    log.info("%s│%s│%s", C.B, _box_line(text), C.B + C.X)
+
+
+def _short_market_title(title: str) -> str:
+    """Extrae solo el horario del título. Ej: '1:15PM-1:30PM'."""
+    m = _re_mod.search(r"\d{1,2}:\d{2}[AP]M[-–]\d{1,2}:\d{2}[AP]M", title)
+    return m.group(0) if m else title[:30]
+
+
+def _merge_positions(positions: list) -> list[dict]:
+    """Agrupa posiciones UP+DN del mismo mercado en una entrada por conditionId."""
+    by_cid: dict[str, dict] = {}
+    for p in positions:
+        cid = p.get("conditionId") or p.get("condition_id") or p.get("asset", "")
+        if cid not in by_cid:
+            by_cid[cid] = {
+                "title": p.get("title") or p.get("slug") or "?",
+                "shares": 0.0,
+                "value":  0.0,
+            }
+        by_cid[cid]["shares"] += float(p.get("size") or 0)
+        by_cid[cid]["value"]  += _position_value_usd(p)
+    return list(by_cid.values())
+
+
+def _position_value_usd(p: dict) -> float:
+    """Valor en USD de una posición: currentValue o size * avgPrice."""
+    try:
+        v = p.get("currentValue")
+        if v is not None and v != "":
+            return float(v)
+    except (TypeError, ValueError):
+        pass
+    size = float(p.get("size") or 0)
+    avg = float(p.get("avgPrice") or p.get("avg_price") or 0.5)
+    return size * avg
+
+
+def _log_session_summary(wallet_address: str = "", positions: list | None = None,
+                          loop_count: int = 0, next_redeem_s: float = 0):
+    global _last_summary_error_count
+    positions = positions or []
+    merged   = _merge_positions(positions)
+    n_mkts   = len(merged)
+    usdc     = get_usdc_balance(wallet_address) if wallet_address else -1
+    pos_val  = sum(m["value"] for m in merged)
+    total    = (usdc + pos_val) if usdc >= 0 else pos_val
+
+    try:
+        from src.bot.balance_log import update_bot_balance, get_roi
+        update_bot_balance("place_45_5m", usdc if usdc >= 0 else None, total, len(positions))
+        _roi = get_roi(total)
+    except Exception:
+        _roi = None
+
+    top_fill = "─── SESSION SUMMARY [5m] " + "─" * (_BOX_W - 25)
     log.info("")
-    log.info("%s═══ RESUMEN DE SESIÓN [5m] ═══%s", C.B, C.X)
-    if usdc >= 0:
-        log.info(" %sUSDC.e (MetaMask): $%.2f%s", C.Y, usdc, C.X)
-    log.info(" %sÓrdenes: %d | Fallidas: %d | Bail-outs: %d | Redeems: %d%s",
-             C.B, SESSION_STATS["orders_placed"], SESSION_STATS["orders_failed"],
-             SESSION_STATS["bail_outs"], SESSION_STATS["redemptions"], C.X)
-    net_color = C.G if net >= 0 else C.R
-    log.info(" %sCoste est.: $%.2f | Ganancia est.: $%.2f | Net: %s$%.2f%s",
-             C.B, SESSION_STATS["total_cost_estimate"], SESSION_STATS["total_gain_estimate"], net_color, net, C.X)
-    log.info(" %sErrores: %d%s", C.B, len(SESSION_STATS["errors"]), C.X)
-    for i, e in enumerate(SESSION_STATS["errors"][-10:], 1):
-        log.info("  [%d] %s", i, e)
-    log.info("%s════════════════════════%s", C.B, C.X)
+    log.info("%s┌%s┐%s", C.B, top_fill, C.X)
+
+    # Línea 1: balances
+    usdc_str = f"${usdc:.2f}" if usdc >= 0 else "—"
+    pos_str  = f"${pos_val:.2f}"
+    _bl(f" {C.Y}USDC.e {usdc_str:<9}{C.X}Pos: {n_mkts} ({C.Y}{pos_str}{C.X})  Total: {C.Y}${total:.2f}{C.X}")
+
+    # Línea 2: stats órdenes/redeems
+    o_ok  = SESSION_STATS["orders_placed"]
+    o_err = SESSION_STATS["orders_failed"]
+    bails = SESSION_STATS.get("bail_outs", 0)
+    r_ok  = SESSION_STATS.get("redemptions", 0)
+    r_err = SESSION_STATS.get("redeem_failed", 0)
+    o_col = C.G if o_err == 0 else C.Y
+    r_col = C.C if r_err == 0 else C.Y
+    _bl(f" Buy: {o_col}{o_ok} ok {o_err} err{C.X}  Bail: {bails}  Redeem: {r_col}{r_ok} ok {r_err} err{C.X}")
+
+    # Línea 3: ciclo
+    _bl(f" Ciclo #{loop_count}  |  Next redeem: {next_redeem_s:.0f}s")
+
+    # Errores NUEVOS desde el último summary
+    all_errors = SESSION_STATS.get("errors", [])
+    new_errors = all_errors[_last_summary_error_count:]
+    _last_summary_error_count = len(all_errors)
+    if new_errors:
+        for err in new_errors[-3:]:
+            msg = (err.get("error") or err.get("hint") or err.get("side") or "?")[:60]
+            _bl(f"  {C.Y}! {msg}{C.X}")
+
+    # Posiciones agrupadas
+    if merged:
+        _bl(f" {C.B}{'Mercado':<22}  {'Shares':>6}  {'Valor':>8}{C.X}")
+        log.info("%s│%s│%s", C.B, _box_line(f" {'─'*22}  {'─'*6}  {'─'*8}"), C.B + C.X)
+        for m in merged[:6]:
+            slot = _short_market_title(m["title"])
+            _bl(f"   {C.Y}{slot:<22}{C.X}  {m['shares']:>6.0f}  ${m['value']:>7.2f}")
+
+    # ROI global
+    if _roi:
+        pnl_col = C.G if _roi["pnl"] >= 0 else C.R
+        sign    = "+" if _roi["pnl"] >= 0 else ""
+        _bl(f" ROI desde {_roi['start_date']}  base ${_roi['start_balance']:.0f}"
+            f"  PnL {pnl_col}{sign}${_roi['pnl']:.2f}{C.X}"
+            f"  ({pnl_col}{sign}{_roi['roi_pct']:.2f}%{C.X})")
+
+    log.info("%s└%s┘%s", C.B, "─" * _BOX_W, C.X)
 
 
 async def run():
-    global WALLET_ADDRESS
-    log.info("%sArchivo de log: %s%s", C.B, LOG_FILE, C.X)
-    log.info("%sInicializando SDK (mercados BTC 5m)...%s", C.B, C.X)
+    global WALLET_ADDRESS, redeem_r_requested, BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, MIN_WALLET_RESERVE
+    log.info("%sLog file: %s%s", C.B, LOG_FILE, C.X)
+    log.info("%sInitializing SDK (BTC 5m markets)...%s", C.B, C.X)
     client = init_clob_client()
     relayer = init_relayer()
 
     wallet_address = ""
+    usdc_bal = -1.0
     try:
         from eth_account import Account
         pk = os.environ.get("POLYMARKET_PRIVATE_KEY", "")
@@ -466,24 +822,62 @@ async def run():
             WALLET_ADDRESS = wallet_address
             usdc_bal = get_usdc_balance(wallet_address)
             if usdc_bal >= 0:
-                log.info(" %sUSDC.e (MetaMask):%s $%.2f", C.Y, C.X, usdc_bal)
+                log.info(" %sUSDC.e balance (MetaMask): $%.2f%s", C.Y, usdc_bal, C.X)
     except Exception:
         pass
 
-    log.info("%sSDK listo [5m]. Total: $%.0f | Usable: $%.1f | Por mercado: $%.1f | UP: %d DN: %d @ %.2f%s",
+    # Aplicar Kelly sizing si está habilitado y tenemos balance MetaMask
+    if KELLY_ENABLED and usdc_bal > 0:
+        BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN = apply_kelly_sizing(usdc_bal)
+        USABLE_BUDGET = BUDGET_PER_MARKET * MAX_MARKETS_EXPOSURE
+    elif KELLY_ENABLED:
+        log.warning(" Kelly habilitado pero no se pudo leer balance MetaMask — usando config estática.")
+
+    log.info("%sSDK ready [5m]. Total: $%.0f | Usable: $%.1f | Per market: $%.1f | UP: %d DN: %d @ %.2f%s",
              C.B, TOTAL_BUDGET, USABLE_BUDGET, BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, PRICE, C.X)
     if relayer:
-        log.info("Auto-redeem enabled (gasless relayer).\n")
+        log.info(" %sAuto-redeem %son%s (relayer gasless)\n", C.B, C.C, C.X)
     else:
-        log.info("Auto-redeem DISABLED (no builder creds).\n")
-
+        log.info(" %sAuto-redeem %soff%s (no builder creds)\n", C.B, C.Y, C.X)
+    _start_redeem_r_listener()
+    if sys.stdin.isatty():
+        log.info(" %sConsola: pulsa **r** para Redeem all.%s\n", C.Y, C.X)
+    # Balance CLOB + AUTO MIN_WALLET_RESERVE basado en Kelly
+    clob_bal, clob_allow = get_collateral_balance_allowance(client)
+    if clob_bal >= 0 and clob_allow >= 0:
+        log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
+        if KELLY_ENABLED and clob_bal > 0:
+            kelly_reserve_pct = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
+            MIN_WALLET_RESERVE = max(5.0, round(clob_bal * kelly_reserve_pct, 2))
+            log.info(
+                " Kelly reserve auto: MIN_WALLET_RESERVE=$%.2f"
+                " (%.0f%% de CLOB $%.2f ← 100%% − %.0f%% Kelly × %d mercados)",
+                MIN_WALLET_RESERVE, kelly_reserve_pct * 100, clob_bal,
+                KELLY_FRACTION * 100, MAX_MARKETS_EXPOSURE,
+            )
+        recommended = BUDGET_PER_MARKET
+        if clob_bal < 5.0 or clob_allow < 5.0:
+            log.warning(
+                "Minimum to place orders: $5 balance + $5 allowance (recommended $%.0f+). Wallet may be insufficient.",
+                recommended,
+            )
+        else:
+            log.info("Minimum: $5 balance + $5 allowance (recommended $%.0f+ for this bot). Wallet OK.", recommended)
+    # Verificar allowance CTF on-chain (necesario para SELL / bail-out).
+    if wallet_address:
+        _ctf_ok = check_ctf_allowance(wallet_address)
+        if _ctf_ok:
+            log.info("%sCTF allowance OK (sell/bail-out habilitado).%s", C.G, C.X)
+        else:
+            log.warning("%s⚠ CTF allowance NO configurado — bail-out/SELL fallarán con 'not enough allowance'.%s", C.Y, C.X)
+            log.warning("%s  Solución: python scripts/approve_allowance.py%s", C.Y, C.X)
     ws_feed = WSBookFeed()
     placed_markets = set()
     past_markets = {}
     loop_count = 0
 
     now = int(time.time())
-    log.info("%sBuscando mercados 5m recientes con posiciones por redimir...%s", C.B, C.X)
+    log.info("%sScanning recent 5m markets for redemption...%s", C.B, C.X)
     scan_ts = REF_EPOCH
     while scan_ts < now - 7200:
         scan_ts += MARKET_INTERVAL
@@ -495,12 +889,13 @@ async def run():
                 "redeemed": False,
                 "up_token": mkt["up_token"],
                 "dn_token": mkt["dn_token"],
+                "title": mkt.get("title", ""),
             }
             placed_markets.add(scan_ts)
         except Exception:
             pass
         scan_ts += MARKET_INTERVAL
-    log.info("%sEncontrados %d mercados 5m para seguir (redemption).%s\n", C.B, len(past_markets), C.X)
+    log.info("%sFound %d 5m market(s) to track (redemption).%s\n", C.B, len(past_markets), C.X)
 
     last_ws_prices = {}
 
@@ -523,9 +918,9 @@ async def run():
 
             secs_until = ts - now
 
-            log.info("%s%s%s", C.B, "═" * 55, C.X)
-            log.info("%s MERCADO [5m]: %s%s", C.B, mkt["title"][:50], C.X)
-            log.info("%s Slug: %s | Empieza en: %ds%s", C.B, slug, max(0, secs_until), C.X)
+            log.info("%s%s%s", C.B, "=" * 55, C.X)
+            log.info("%s MARKET [5m]: %s%s", C.B, mkt["title"][:50], C.X)
+            log.info("%s Slug: %s | Starts in: %ds%s", C.B, slug, max(0, secs_until), C.X)
 
             if not ws_feed.is_connected:
                 await ws_feed.start([mkt["up_token"], mkt["dn_token"]])
@@ -535,9 +930,9 @@ async def run():
             up_bal = check_token_balance(client, mkt["up_token"])
             dn_bal = check_token_balance(client, mkt["dn_token"])
             if up_bal > 0 or dn_bal > 0:
-                log.info(" %sYa tienes posición (UP=%.1f, DN=%.1f) — omitiendo%s", C.Y, up_bal, dn_bal, C.X)
+                log.info(" %sAlready have position (UP=%.1f, DN=%.1f) — skipping%s", C.Y, up_bal, dn_bal, C.X)
                 placed_markets.add(ts)
-                past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"]}
+                past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
                 continue
 
             try:
@@ -547,47 +942,109 @@ async def run():
                             if o.get("status") == "LIVE"
                             and o.get("asset_id") in market_tokens]
                 if existing:
-                    log.info(" %sEste mercado ya tiene %d orden(es) en libro — omitiendo%s", C.Y, len(existing), C.X)
+                    log.info(" %sThis market already has %d order(s) on book — skipping%s", C.Y, len(existing), C.X)
                     placed_markets.add(ts)
-                    past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"]}
+                    past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
                     continue
                 live_asset_ids = {o["asset_id"] for o in live_orders
                                  if o.get("status") == "LIVE" and o.get("asset_id")}
                 markets_with_orders = len(live_asset_ids) // 2
                 if markets_with_orders >= MAX_MARKETS_EXPOSURE:
-                    log.info(" %sLímite exposición (%d mercados) — omitiendo %s%s", C.Y, MAX_MARKETS_EXPOSURE, slug[:35], C.X)
+                    log.info(" %sExposure limit (%d markets) — skipping%s", C.Y, MAX_MARKETS_EXPOSURE, C.X)
+                    continue
+                clob_bal, _ = get_collateral_balance_allowance(client)
+                if clob_bal >= 0 and clob_bal < MIN_WALLET_RESERVE + BUDGET_PER_MARKET:
+                    log.info(" %sWallet reserve: $%.2f < $%.0f + $%.2f — skipping%s", C.Y, clob_bal, MIN_WALLET_RESERVE, BUDGET_PER_MARKET, C.X)
                     continue
             except Exception:
                 pass
 
-            up_id = place_order(client, mkt["up_token"], "UP ", SHARES_UP, PRICE)
-            dn_id = place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE)
+            # --- Depth check (Becker 2025): liquidez asimétrica → riesgo ejecución no-atómica ---
+            up_depth = _ask_depth_at(ws_feed, mkt["up_token"], PRICE)
+            dn_depth = _ask_depth_at(ws_feed, mkt["dn_token"], PRICE)
+            if up_depth >= 0 and dn_depth >= 0:
+                log.info(" Book depth @≤%.2f: UP=%.1f DN=%.1f shares (need %d)",
+                         PRICE, up_depth, dn_depth, SHARES_UP)
+                ONE_SIDED_THRESHOLD = max(SHARES_UP, SHARES_DOWN) * 0.5
+                if (up_depth >= ONE_SIDED_THRESHOLD and dn_depth < 1.0) or \
+                   (dn_depth >= ONE_SIDED_THRESHOLD and up_depth < 1.0):
+                    log.warning(" %sDepth asimétrica — un lado llenaría inmediatamente, "
+                                "el otro sin liquidez. Saltando ciclo para evitar posición one-sided.%s",
+                                C.Y, C.X)
+                    continue
+            else:
+                log.debug(" WS book sin datos — omitiendo depth check (órdenes maker normales)")
+
+            # --- Colocar UP y DOWN en PARALELO (reduce riesgo ejecución no-atómica) ---
+            up_id, dn_id = await asyncio.gather(
+                asyncio.to_thread(place_order, client, mkt["up_token"], "UP ", SHARES_UP, PRICE),
+                asyncio.to_thread(place_order, client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE),
+            )
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
-            log.info(" %sListo: %d órdenes colocadas. Coste máx. este mercado: $%.2f%s", C.G, placed, BUDGET_PER_MARKET, C.X)
-            log.info("")
+            log.info(" %sDone: %d order(s) placed (paralelo). Max cost this market: $%.2f%s",
+                     C.G, placed, BUDGET_PER_MARKET, C.X)
 
             placed_markets.add(ts)
-            past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"]}
+            past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
 
         await check_bail_out(client, ws_feed, past_markets)
 
+        if redeem_r_requested:
+            redeem_r_requested = False
+            log.info(" %sRedeem all (tecla r)...%s", C.Y, C.X)
+            await try_redeem_all(client, relayer, past_markets)
         for ts, info in past_markets.items():
             if info.get("bailed") or info.get("redeemed"):
                 continue
             up_ask = ws_feed.get_best_ask(info.get("up_token", ""))
             dn_ask = ws_feed.get_best_ask(info.get("dn_token", ""))
             if up_ask is not None or dn_ask is not None:
-                log.info(" %s[%d]%s Precios WS: UP ask=%.2f | DN ask=%.2f", C.B, ts, C.X, up_ask or 0, dn_ask or 0)
                 last_ws_prices[ts] = (up_ask, dn_ask)
+            log.debug(" [%d] WS prices: UP ask=%.2f | DN ask=%.2f", ts, up_ask or 0, dn_ask or 0)
 
         await try_redeem_all(client, relayer, past_markets)
 
         loop_count += 1
-        if loop_count % 20 == 0 and loop_count > 0:
-            _log_session_summary(wallet_address)
+        if loop_count % 20 == 0:
+            _cb = clob_bal if 'clob_bal' in vars() else 0.0  # type: ignore[name-defined]
+            parts: list[str] = []
+            for _ts_k, (_up_p, _dn_p) in sorted(last_ws_prices.items()):
+                _raw_title = past_markets.get(_ts_k, {}).get("title", "")
+                _lbl = _short_market_title(_raw_title) if _raw_title else (
+                    lambda _dt: f"{_dt.hour%12 or 12}:{_dt.minute:02d}{'PM' if _dt.hour>=12 else 'AM'}"
+                )(datetime.fromtimestamp(_ts_k))
+                _u = f"{_up_p:.3f}" if _up_p else " -- "
+                _d = f"{_dn_p:.3f}" if _dn_p else " -- "
+                _sum = (_up_p or 0) + (_dn_p or 0)
+                _sig = (f"  {C.G}<<<{C.X}" if _sum > 0 and _sum < 0.92
+                        else f"  {C.Y}<{C.X}" if _sum > 0 and _sum < 0.97
+                        else "")
+                parts.append(
+                    f"{C.B}{_lbl}{C.X}  UP {C.Y}{_u}{C.X}  DN {C.Y}{_d}{C.X}"
+                    f"  S={_sum:.3f}{_sig}"
+                )
+            mkt_str = f"  {C.B}|{C.X}  ".join(parts) if parts else f"{C.B}(sin datos WS){C.X}"
+            try:
+                from src.bot.balance_log import get_roi as _get_roi
+                _roi_c = _get_roi(_cb)
+                _roi_str = (
+                    f"  {C.G if _roi_c['pnl'] >= 0 else C.R}"
+                    f"ROI {'+' if _roi_c['pnl'] >= 0 else ''}{_roi_c['roi_pct']:.2f}%{C.X}"
+                ) if _roi_c else ""
+            except Exception:
+                _roi_str = ""
+            log.info("%s#%d [5m]%s  %s  %sCLOB $%.2f%s%s",
+                     C.B, loop_count, C.X, mkt_str, C.Y, _cb, C.X, _roi_str)
 
-        await asyncio.sleep(3)
+        if loop_count % 80 == 0 and loop_count > 0:
+            positions = await fetch_positions(wallet_address)
+            _log_session_summary(wallet_address, positions, loop_count, 0)
+            clob_now, _ = get_collateral_balance_allowance(client)
+            if clob_now >= 0:
+                clob_bal = clob_now  # type: ignore[assignment]
+
+        await asyncio.sleep(LOOP_INTERVAL_SECONDS)
 
         past_markets = {ts: v for ts, v in past_markets.items() if ts > now - 7200}
         placed_markets = {ts for ts in placed_markets if ts > now - MARKET_INTERVAL}
@@ -597,5 +1054,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(run())
     except KeyboardInterrupt:
-        log.info("\n%sDetenido por el usuario.%s", C.Y, C.X)
+        log.info("\n%sStopped by user.%s", C.Y, C.X)
         _log_session_summary(WALLET_ADDRESS)

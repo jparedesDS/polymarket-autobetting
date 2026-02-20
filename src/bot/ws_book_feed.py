@@ -15,8 +15,10 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
-PING_INTERVAL_S = 20.0
-IDLE_TIMEOUT_S = 60.0
+# Polymarket docs: Market channel — send PING every 10s; server responds PONG. Else connection drops (~10s).
+PING_INTERVAL_S = 10.0
+# Si no llegan updates para un token en este tiempo, el libro se considera stale (get_book devuelve None). 30 = detectar antes.
+IDLE_TIMEOUT_S = 30.0
 MAX_BACKOFF_S = 60.0
 
 

@@ -17,7 +17,7 @@ Bot de trading automático para mercados de predicción BTC en Polymarket. Opera
 
 - Python 3.10+
 - Cuenta en Polymarket con wallet (MetaMask EOA)
-- USDC.e en Polygon para operar
+- USDC.e en Polygon y **depositado en Polymarket** (polymarket.com → Balance/Funds → Deposit). Si no depositas, el bot falla con `not enough balance / allowance`.
 
 ---
 
@@ -43,6 +43,8 @@ pip install -r requirements.txt
    - `POLYMARKET_PRIVATE_KEY` — Clave privada de tu wallet (MetaMask)
    - `POLYMARKET_BUILDER_API_KEY` / `POLYMARKET_BUILDER_SECRET` / `POLYMARKET_BUILDER_PASSPHRASE` — Para auto-redeem gasless (opcional)
 
+3. **Deposita USDC en Polymarket** (primera vez): polymarket.com → conectar wallet → Balance/Funds → Deposit. Sin esto el CLOB rechaza órdenes con `not enough balance / allowance`.
+
 ---
 
 ## Ejecución
@@ -58,6 +60,34 @@ python scripts/place_45.py
 .\venv\Scripts\Activate.ps1
 python scripts/place_45_5m.py
 ```
+
+### Copy-trader (un solo proceso: copia + redeem)
+```powershell
+python scripts/copy_trader.py
+```
+Requiere en `.env`: `COPY_TRADER_USER_ADDRESSES` (direcciones a copiar, coma), `COPY_TRADER_PROXY_WALLET` (nuestra wallet). Opcional: `COPY_TRADER_COPY_SIZE_USD`, `COPY_TRADER_REDEEM_INTERVAL_SECONDS`. Sell y redeem usan la misma lógica que place_45 (mejor bid, relayer gasless).
+
+### Redeem manual (sin interrumpir place_45 / copy_trader)
+```powershell
+python scripts/redeem_manual.py
+```
+Ejecuta una pasada de redeems gasless con tus posiciones cerradas/redeemables y termina. Mismas credenciales Builder que el resto.
+
+**Si el relayer falla varias veces (429, límite diario):** para retirar a tu cartera pagando gas en POL:
+```powershell
+python scripts/redeem_manual_onchain.py --all
+```
+Ver [docs/REDEEM_RELAYER.md](docs/REDEEM_RELAYER.md#si-el-redeem-falla-varias-veces-retirar-on-chain).
+
+### Bot de Telegram (dashboard y control)
+```powershell
+python scripts/telegram_bot.py
+```
+O con auto-reinicio si se cae: `python scripts/run_telegram_bot_loop.py`  
+O todo en uno (place_45 + copy_trader + telegram): `python scripts/run_all.py`
+
+Bot con **Summary**, **Pos**, **Bots** (place_45/copy_trader: Restart, Pause/Resume, Parameters) y **Redeem all**. Tras Redeem o Restart/Pause/Resume vuelve a Summary con mensaje ✅/❌. Requiere `TELEGRAM_BOT_TOKEN` en `.env`.  
+**Documentación:** [docs/TELEGRAM_BOT.md](docs/TELEGRAM_BOT.md) (BotFather, scripts, botones, alertas). [TELEGRAM_CHECKLIST.md](TELEGRAM_CHECKLIST.md) (checklist rápido).
 
 ### Scripts auxiliares
 ```powershell
@@ -87,13 +117,17 @@ poly-autobetting/
 ├── scripts/
 │   ├── place_45.py        # Bot mercados 15 min
 │   ├── place_45_5m.py     # Bot mercados 5 min
+│   ├── copy_trader.py     # Copy-trading + redeem (un proceso)
+│   ├── telegram_bot.py    # Bot Telegram: dashboard, posiciones, parámetros
+│   ├── run_all.py        # place_45 + copy_trader + telegram (Reiniciar funciona)
 │   ├── verify_polymarket.py
 │   └── report_ganancias.py
 ├── src/bot/
 │   ├── colores.py         # Paleta de colores para consola
 │   └── ws_book_feed.py    # WebSocket precios en tiempo real
-├── logs/                  # Logs diarios (bot_YYYYMMDD.log)
+├── logs/                  # Logs diarios (bot_YYYYMMDD.log, telegram_bot.log)
 ├── .env                   # Credenciales (no subir a git)
+├── TELEGRAM_CHECKLIST.md  # Checklist bot Telegram
 └── requirements.txt
 ```
 
@@ -116,6 +150,12 @@ poly-autobetting/
 - **Consola:** INFO, con colores
 - **Archivo:** `logs/bot_YYYYMMDD.log` (DEBUG)
 - **Resumen:** Cada 60 segundos (órdenes, redeems, PnL estimado)
+
+---
+
+## Redeem gasless (relayer)
+
+Si ves **429** o "Not possible yet, will retry" al redimir: no es fallo del programa; es el **límite del relayer** de Polymarket (25 peticiones/minuto y cupo diario según tu tier de Builder). La implementación sigue la [documentación oficial](https://docs.polymarket.com/developers/builders/relayer-client). Detalle en **[docs/REDEEM_RELAYER.md](docs/REDEEM_RELAYER.md)**. **Cómo evitar 429 (variables y buenas prácticas):** **[docs/EVITAR_429_RELAYER.md](docs/EVITAR_429_RELAYER.md)**.
 
 ---
 

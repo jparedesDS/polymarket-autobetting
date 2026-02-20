@@ -5,3 +5,5 @@ py-builder-relayer-client>=0.0.1
 web3>=6.0.0
 eth-abi>=4.0.0
 websockets>=11.0
+python-telegram-bot>=21.0
+rich>=13.0.0

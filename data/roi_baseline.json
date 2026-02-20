@@ -1,0 +1,5 @@
+{
+  "start_date": "2026-02-20",
+  "start_balance": 260.0,
+  "note": "Balance inicial para calculo de ROI. Modificar manualmente si se resetea."
+}
