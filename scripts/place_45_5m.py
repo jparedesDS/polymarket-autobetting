@@ -55,6 +55,9 @@ fh.setFormatter(logging.Formatter(
 ))
 log.addHandler(fh)
 
+PAUSE_FILE = os.path.join(PROJECT_ROOT, "data", "pause_place_45_5m.txt")
+PID_FILE = os.path.join(PROJECT_ROOT, "data", "place_45_5m.pid")
+
 # Wallet (para resumen USDC.e al salir)
 WALLET_ADDRESS = ""
 
@@ -63,6 +66,9 @@ SESSION_STATS = {
     "start": datetime.now().isoformat(),
     "orders_placed": 0,
     "orders_failed": 0,
+    "markets_entered": 0,        # mercados donde pusimos ≥1 orden
+    "pairs_both_filled": 0,      # UP+DN ambos presentes en el redeem → par completo (+11%)
+    "pairs_one_filled": 0,       # solo una leg presente en el redeem
     "bail_outs": 0,
     "redemptions": 0,
     "redeem_failed": 0,
@@ -276,12 +282,24 @@ async def get_market_info(slug: str) -> dict:
         }
 
 
+def _get_private_key() -> str:
+    pk = os.getenv("POLYMARKET_PRIVATE_KEY", "").strip()
+    if not pk:
+        raise SystemExit(
+            "[ERROR] POLYMARKET_PRIVATE_KEY no está configurada en el archivo .env\n"
+            "        Edita .env y añade tu clave privada (sin 0x)."
+        )
+    if pk.startswith("0x"):
+        pk = pk[2:]
+    return pk
+
+
 def init_clob_client():
     """Initialize py-clob-client SDK."""
     from py_clob_client.client import ClobClient
     from py_clob_client.clob_types import ApiCreds
 
-    pk = os.environ["POLYMARKET_PRIVATE_KEY"]
+    pk = _get_private_key()
     client = ClobClient(
         "https://clob.polymarket.com",
         chain_id=137,
@@ -317,9 +335,31 @@ def init_relayer():
     return RelayClient(
         relayer_url="https://relayer-v2.polymarket.com",
         chain_id=137,
-        private_key=os.environ["POLYMARKET_PRIVATE_KEY"],
+        private_key=_get_private_key(),
         builder_config=builder_config,
     )
+
+
+def _write_pid_file():
+    os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+    with open(PID_FILE, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+
+
+def _remove_pid_file():
+    try:
+        if os.path.exists(PID_FILE):
+            os.remove(PID_FILE)
+    except Exception:
+        pass
+
+
+def _stat_error(entry: dict) -> None:
+    """Añade un error a SESSION_STATS con cap de 100 entradas."""
+    errs = SESSION_STATS["errors"]
+    errs.append(entry)
+    if len(errs) > 100:
+        del errs[:-100]
 
 
 def place_order(client, token_id: str, side_label: str, shares: float, price: float):
@@ -347,11 +387,11 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
             return oid
         else:
             SESSION_STATS["orders_failed"] += 1
-            SESSION_STATS["errors"].append({"type": "no_order_id", "side": side_label, "result": str(result)[:200]})
+            _stat_error({"type": "no_order_id", "side": side_label, "result": str(result)[:200]})
             log.warning(" %s[BUY]%s %s — no order ID", C.G, C.X, side_label)
     except Exception as e:
         SESSION_STATS["orders_failed"] += 1
-        SESSION_STATS["errors"].append({"type": "place_order", "side": side_label, "error": f"{type(e).__name__}: {e}"})
+        _stat_error({"type": "place_order", "side": side_label, "error": f"{type(e).__name__}: {e}"})
         log.error(" %s[BUY FAILED]%s %s", C.G, C.X, side_label)
     return None
 
@@ -413,7 +453,7 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             log.warning(" %s[SELL]%s %s — insufficient shares", C.R, C.X, side_label)
             return None
         if not book.bids:
-            SESSION_STATS["errors"].append({"type": "sell_no_bids", "side": side_label})
+            _stat_error({"type": "sell_no_bids", "side": side_label})
             log.warning(" %s[SELL]%s %s — no bids", C.R, C.X, side_label)
             return None
         best_bid = float(book.bids[0].price)
@@ -446,11 +486,11 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             log.info(" %s[SELL placed]%s [%s] est. PnL $%.2f", C.R, C.X, oid[:12], pnl_est)
             return oid
         else:
-            SESSION_STATS["errors"].append({"type": "sell_no_order_id", "side": side_label})
+            _stat_error({"type": "sell_no_order_id", "side": side_label})
             log.warning(" %s[SELL]%s %s — no order ID", C.R, C.X, side_label)
     except Exception as e:
         hint = _sell_error_hint(e)
-        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": hint[:200]})
+        _stat_error({"type": "sell", "side": side_label, "error": hint[:200]})
         log.error(" %s[SELL FAILED]%s %s — %s", C.R, C.X, side_label, hint)
     return None
 
@@ -467,7 +507,7 @@ def cancel_market_orders(client, token_ids: set):
             client.cancel_orders(to_cancel)
             log.info(" %sCancelled %d order(s)%s", C.Y, len(to_cancel), C.X)
     except Exception as e:
-        SESSION_STATS["errors"].append({"type": "cancel", "error": str(e)})
+        _stat_error({"type": "cancel", "error": str(e)})
         log.error(" Error cancelling: %s", e)
 
 
@@ -585,11 +625,46 @@ async def check_bail_out(
             info["bailed"] = True
 
 
-async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> tuple[bool, str | None]:
-    """Redeem resolved positions via gasless relayer. Returns (ok, err_code); err_code '429' = rate limit."""
+async def redeem_market(
+    relayer,
+    condition_id: str,
+    neg_risk: bool,
+    pending_tx_id: str | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Redeem resolved positions via gasless relayer.
+    Returns (ok, err_code, tx_id).
+    - ok=True  → redeemed.
+    - err_code='429' → rate limit.
+    - tx_id    → si timeout, el ID de la tx en vuelo para verificar en el próximo ciclo.
+
+    Si pending_tx_id se pasa, solo verifica el estado de esa tx sin enviar una nueva.
+    Esto evita duplicados cuando el ciclo anterior terminó en timeout.
+    """
     from web3 import Web3
     from eth_abi import encode
     from py_builder_relayer_client.models import SafeTransaction, OperationType
+
+    MAX_POLL = 60  # 60 × REDEEM_STATUS_POLL_INTERVAL = ~60 s
+
+    # --- Si hay una tx pendiente del ciclo anterior, verificar primero ---
+    if pending_tx_id:
+        try:
+            status = relayer.get_transaction(pending_tx_id)
+            if isinstance(status, list):
+                status = status[0]
+            state = status.get("state", "")
+            if "CONFIRMED" in state:
+                log.info(" %s[REDEEM OK]%s Confirmed (tx pendiente: %s)", C.C, C.X, pending_tx_id[:16])
+                return True, None, None
+            if "FAILED" in state or "INVALID" in state:
+                log.warning(" %s[REDEEM]%s tx pendiente fallida (%s) — reintentando", C.C, C.X, pending_tx_id[:16])
+                # Caer al flujo normal: enviar nueva tx
+            else:
+                # Todavía en vuelo — seguir esperando
+                log.debug("[REDEEM] tx pendiente aún en %s (%s)", state, pending_tx_id[:16])
+                return False, None, pending_tx_id
+        except Exception as e:
+            log.debug("[REDEEM] No se pudo verificar tx pendiente: %s", e)
 
     if neg_risk:
         NEG_RISK_ADAPTER = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
@@ -612,34 +687,36 @@ async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> tuple[boo
 
     try:
         resp = relayer.execute([tx], "Redeem positions")
-        log.info(" %s[REDEEM]%s Sent: %s", C.C, C.X, resp.transaction_id)
+        tx_id = resp.transaction_id
+        log.info(" %s[REDEEM]%s Sent: %s", C.C, C.X, tx_id)
 
-        for _ in range(20):
+        for _ in range(MAX_POLL):
             await asyncio.sleep(REDEEM_STATUS_POLL_INTERVAL)
-            status = relayer.get_transaction(resp.transaction_id)
+            status = relayer.get_transaction(tx_id)
             if isinstance(status, list):
                 status = status[0]
             state = status.get("state", "")
             if "CONFIRMED" in state:
                 log.info(" %s[REDEEM OK]%s Confirmed", C.C, C.X)
-                return True, None
+                return True, None, None
             if "FAILED" in state or "INVALID" in state:
                 err = status.get("errorMsg", "")[:80]
-                SESSION_STATS["errors"].append({"type": "redeem_failed", "error": err})
+                _stat_error({"type": "redeem_failed", "error": err})
                 log.error(" %s[REDEEM FAILED]%s", C.C, C.X)
-                return False, None
-        SESSION_STATS["errors"].append({"type": "redeem_timeout", "error": "timeout"})
-        log.warning(" %s[REDEEM]%s Timeout", C.C, C.X)
-        return False, None
+                return False, None, None
+        # Timeout: guardar tx_id para verificar en el próximo ciclo sin re-enviar
+        _stat_error({"type": "redeem_timeout", "error": "timeout"})
+        log.warning(" %s[REDEEM]%s Timeout — tx %s en vuelo, verificando próximo ciclo", C.C, C.X, tx_id[:16])
+        return False, None, tx_id
     except Exception as e:
         err_str = str(e)
-        SESSION_STATS["errors"].append({"type": "redeem", "error": err_str})
+        _stat_error({"type": "redeem", "error": err_str})
         err_code = "429" if "429" in err_str or "rate limit" in err_str.lower() else None
         if err_code:
             log.warning(" %s[REDEEM]%s — Not possible yet, will retry (próximo ciclo on-chain si activo)", C.C, C.X)
         else:
             log.error(" %s[REDEEM ERROR]%s %s", C.C, C.X, err_str[:60])
-        return False, err_code
+        return False, err_code, None
 
 
 def check_token_balance(client, token_id: str) -> float:
@@ -754,21 +831,42 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             info["redeemed"] = True
             continue
 
+        # --- Clasificación de fills (solo si no fue bail-out previo) ---
+        if not info.get("bailed") and not info.get("fill_classified"):
+            info["fill_classified"] = True
+            if up_bal > 0 and dn_bal > 0:
+                SESSION_STATS["pairs_both_filled"] += 1
+                log.info(" [FILL] PAR COMPLETO — UP=%.1f DN=%.1f (%s)", up_bal, dn_bal,
+                         mkt.get("title", slug)[:40])
+            else:
+                SESSION_STATS["pairs_one_filled"] += 1
+                filled_side = "UP" if up_bal > 0 else "DN"
+                log.info(" [FILL] SINGLE LEG — solo %s llenó (%.1f shares)", filled_side, max(up_bal, dn_bal))
+
         cost_est = (up_bal + dn_bal) * PRICE
         gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
         log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f",
                  C.C, C.X, mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
 
         cond_id = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
-        ok, err_code = await redeem_market(relayer, cond_id, mkt.get("neg_risk", False))
+        pending_tx = info.get("pending_tx_id")
+        ok, err_code, new_tx_id = await redeem_market(
+            relayer, cond_id, mkt.get("neg_risk", False),
+            pending_tx_id=pending_tx,
+        )
         if ok:
             SESSION_STATS["redemptions"] += 1
             SESSION_STATS["total_gain_estimate"] += gain_est
             info["redeemed"] = True
+            info.pop("pending_tx_id", None)
             redeemed.append(ts)
             redeemed_this_run += 1
             log.info(" %s[REDEEM OK]%s gain=$%.2f | total est=$%.2f", C.C, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
+        elif new_tx_id:
+            info["pending_tx_id"] = new_tx_id
+            log.debug("[REDEEM] tx pendiente guardado: %s", new_tx_id[:20])
         else:
+            info.pop("pending_tx_id", None)
             SESSION_STATS["redeem_failed"] += 1
             if err_code == "429" and AUTO_ONCHAIN_ON_429:
                 _use_onchain_next_redeem_pass = True
@@ -938,6 +1036,7 @@ async def run():
     if sys.stdin.isatty():
         log.info(" %sConsola: pulsa **r** para Redeem all.%s\n", C.Y, C.X)
     # Balance CLOB + AUTO MIN_WALLET_RESERVE basado en Kelly
+    clob_bal: float = 0.0
     clob_bal, clob_allow = get_collateral_balance_allowance(client)
     if clob_bal >= 0 and clob_allow >= 0:
         log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
@@ -972,6 +1071,7 @@ async def run():
     past_markets = {}
     loop_count = 0
 
+    _write_pid_file()
     asyncio.create_task(btc_feed.start())
 
     # market_resolved callback: dispara redeem inmediato sin esperar el intervalo
@@ -1023,6 +1123,11 @@ async def run():
     last_redeem_ts = 0.0
 
     while True:
+        if os.path.exists(PAUSE_FILE):
+            log.info(" Pausado (Telegram). Reanudar desde Bots.")
+            await asyncio.sleep(10)
+            continue
+
         now = int(time.time())
         timestamps = next_market_timestamps(now)
 
@@ -1035,7 +1140,7 @@ async def run():
             try:
                 mkt = await get_market_info(slug)
             except Exception as e:
-                SESSION_STATS["errors"].append({"type": "get_market", "slug": slug[:30], "error": str(e)[:100]})
+                _stat_error({"type": "get_market", "slug": slug[:30], "error": str(e)[:100]})
                 log.debug("Market %s not available yet: %s", slug, e)
                 continue
 
@@ -1115,6 +1220,11 @@ async def run():
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
             log.info(" %sDone: %d order(s) placed (paralelo). Max cost this market: $%.2f%s",
                      C.G, placed, BUDGET_PER_MARKET, C.X)
+            if placed > 0:
+                SESSION_STATS["markets_entered"] += 1
+            if placed == 1:
+                log.warning(" [ONE-SIDE] Solo %s colocado — exposición one-sided si llena.",
+                            "UP" if up_id else "DN")
 
             placed_markets.add(ts)
             _btc_open = btc_feed.best_price()
@@ -1156,7 +1266,7 @@ async def run():
 
         loop_count += 1
         if loop_count % 20 == 0:
-            _cb = clob_bal if 'clob_bal' in vars() else 0.0  # type: ignore[name-defined]
+            _cb = clob_bal if clob_bal >= 0 else 0.0  # type: ignore[name-defined]
             parts: list[str] = []
             for _ts_k, (_up_p, _dn_p) in sorted(last_ws_prices.items()):
                 _raw_title = past_markets.get(_ts_k, {}).get("title", "")
@@ -1205,3 +1315,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log.info("\n%sStopped by user.%s", C.Y, C.X)
         _log_session_summary(WALLET_ADDRESS)
+    finally:
+        _remove_pid_file()

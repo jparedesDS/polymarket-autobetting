@@ -450,6 +450,14 @@ def _simple_error(e: Exception, max_len: int = 60) -> str:
     return msg or type(e).__name__
 
 
+def _stat_error(entry: dict) -> None:
+    """Añade un error a SESSION_STATS con cap de 100 entradas (evita crecimiento ilimitado en sesiones largas)."""
+    errs = SESSION_STATS["errors"]
+    errs.append(entry)
+    if len(errs) > 100:
+        del errs[:-100]  # conservar solo los 100 más recientes
+
+
 def place_order(client, token_id: str, side_label: str, shares: float, price: float):
     """Place a single limit buy order. Returns order ID or None."""
     from py_clob_client.order_builder.constants import BUY
@@ -481,11 +489,11 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
             return oid
         else:
             SESSION_STATS["orders_failed"] += 1
-            SESSION_STATS["errors"].append({"type": "no_order_id", "side": side_label, "result": str(result)[:200]})
+            _stat_error({"type": "no_order_id", "side": side_label, "result": str(result)[:200]})
             log.warning(" [BUY] %s — no order ID", side_label)
     except Exception as e:
         SESSION_STATS["orders_failed"] += 1
-        SESSION_STATS["errors"].append({"type": "place_order", "side": side_label, "error": _simple_error(e)})
+        _stat_error({"type": "place_order", "side": side_label, "error": _simple_error(e)})
         log.error(" [BUY FAILED] %s — %s", side_label, _simple_error(e))
         log.debug("[ERROR] place_order %s: %s\n%s", side_label, e, traceback.format_exc())
     return None
@@ -508,7 +516,7 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             log.warning(" [SELL] %s — insufficient shares", side_label)
             return None
         if not book.bids:
-            SESSION_STATS["errors"].append({"type": "sell_no_bids", "side": side_label})
+            _stat_error({"type": "sell_no_bids", "side": side_label})
             log.warning(" [SELL] %s — no bids (posición expirará a $0)", side_label)
             return None
         best_bid = float(book.bids[0].price)
@@ -551,7 +559,7 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             log.info(" %s[SELL]%s [%s] est. PnL $%.2f", C.VENTA, C.X, oid[:12], pnl_est)
             return oid
         else:
-            SESSION_STATS["errors"].append({"type": "sell_no_order_id", "side": side_label})
+            _stat_error({"type": "sell_no_order_id", "side": side_label})
             log.warning(" [SELL] %s — no order ID", side_label)
     except Exception as e:
         err_str = str(e)
@@ -570,7 +578,7 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
         else:
             hint = _simple_error(e) or "venta rechazada — revisar mercado o book"
             log.error(" [SELL FAILED] %s — %s", side_label, hint)
-        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": hint[:200]})
+        _stat_error({"type": "sell", "side": side_label, "error": hint[:200]})
         log.debug("[ERROR] sell_at_bid %s: %s\n%s", side_label, e, traceback.format_exc())
     return None
 
@@ -587,7 +595,7 @@ def cancel_market_orders(client, token_ids: set):
             client.cancel_orders(to_cancel)
             log.info(" Cancelled %d order(s)", len(to_cancel))
     except Exception as e:
-        SESSION_STATS["errors"].append({"type": "cancel", "error": str(e)})
+        _stat_error({"type": "cancel", "error": str(e)})
         log.error(" Error cancelling: %s", e)
         log.debug("[ERROR] cancel_market_orders: %s\n%s", e, traceback.format_exc())
 
@@ -787,18 +795,18 @@ async def redeem_market(relayer, condition_id: str, neg_risk: bool,
                 return True, None, None
             if "FAILED" in state or "INVALID" in state:
                 err = (status.get("errorMsg") or status.get("error") or "unknown")[:55]
-                SESSION_STATS["errors"].append({"type": "redeem_failed", "error": err})
+                _stat_error({"type": "redeem_failed", "error": err})
                 log.error(" [REDEEM FAILED] — %s", err)
                 return False, None, None
 
         # Timeout: devolvemos el tx_id para que el caller lo reintente sin re-enviar
-        SESSION_STATS["errors"].append({"type": "redeem_timeout", "error": f"timeout tx={tx_id[:16]}"})
+        _stat_error({"type": "redeem_timeout", "error": f"timeout tx={tx_id[:16]}"})
         log.warning(" [REDEEM] Timeout esperando confirmación — reintentando estado en el próximo ciclo (tx=%s)", tx_id[:16])
         return False, None, tx_id
 
     except Exception as e:
         err_text = _simple_error(e)
-        SESSION_STATS["errors"].append({"type": "redeem", "error": err_text})
+        _stat_error({"type": "redeem", "error": err_text})
         err_code = "429" if err_text.startswith("429:") else None
         if err_code:
             log.warning(" [REDEEM] — Not possible yet, will retry (próximo ciclo on-chain si activo)")
@@ -1181,6 +1189,7 @@ async def run():
     _start_redeem_r_listener()
     if sys.stdin.isatty():
         log.info("Consola: pulsa **r** para Redeem all.")
+    clob_bal: float = 0.0
     clob_bal, clob_allow = get_collateral_balance_allowance(client)
     if clob_bal >= 0 and clob_allow >= 0:
         log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
@@ -1304,7 +1313,7 @@ async def run():
             try:
                 mkt = await get_market_info(slug)
             except Exception as e:
-                SESSION_STATS["errors"].append({"type": "get_market", "slug": slug[:30], "error": str(e)[:100]})
+                _stat_error({"type": "get_market", "slug": slug[:30], "error": str(e)[:100]})
                 log.debug("Market %s not available yet: %s", slug, e)
                 continue
 
@@ -1451,7 +1460,7 @@ async def run():
         loop_count += 1
         _dashboard.update_cycle(loop_count)
         if loop_count % 20 == 0:
-            _cb = clob_bal if 'clob_bal' in vars() else 0.0  # type: ignore[name-defined]
+            _cb = clob_bal if clob_bal is not None else 0.0  # type: ignore[name-defined]
             parts: list[str] = []
             for _ts_k, (_up_p, _dn_p) in sorted(last_ws_prices.items()):
                 _raw_title = past_markets.get(_ts_k, {}).get("title", "")
