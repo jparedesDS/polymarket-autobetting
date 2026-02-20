@@ -25,6 +25,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from src.bot.colores import C
 from src.bot.ws_book_feed import WSBookFeed
+from src.bot.ws_btc_price_feed import WSBtcPriceFeed
 from src.polygon_rpc import get_polygon_w3
 
 from dotenv import load_dotenv
@@ -120,7 +121,12 @@ SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 # Recomendado: 0.05–0.08 (5–8%) con MAX_MARKETS_EXPOSURE=3 → exposición total 15–24%.
 KELLY_ENABLED  = os.getenv("PLACE_45_5M_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")
 KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_5M_KELLY_FRACTION", "0.07"))))
-BAIL_PRICE = 0.72
+BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_BAIL_PRICE", "0.72") or 0.72)))
+# BAIL_BTC_PCT: umbral (%) de movimiento BTC/USD vía RTDS para bail adelantado.
+# 0 = desactivado. Recomendado: 0.4–0.6. (.env: PLACE_45_BAIL_BTC_PCT)
+BAIL_BTC_PCT = float(os.getenv("PLACE_45_BAIL_BTC_PCT", "0.5") or 0.5)
+# MIN_BAIL_BID: si el bid es menor, se registra como bail tardío pero la venta sigue.
+MIN_BAIL_BID = max(0.0, float(os.getenv("PLACE_45_MIN_BAIL_BID", "0.04") or 0.04))
 GAMMA_URL = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"
@@ -411,6 +417,13 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
         if best_bid <= 0:
             log.warning(" %s[SELL]%s %s — invalid bid", C.R, C.X, side_label)
             return None
+        if best_bid < MIN_BAIL_BID:
+            loss_est = (best_bid - PRICE) * shares
+            log.warning(
+                " %s[BAIL TARDÍO]%s %s bid=%.3f < MIN_BAIL_BID=%.2f — "
+                "mercado casi resuelto, recuperación mínima ($%.2f). Vendiendo igualmente.",
+                C.R, C.X, side_label, best_bid, MIN_BAIL_BID, loss_est,
+            )
         pnl_est = (best_bid - PRICE) * shares
         log.info(" %s[SELL]%s %s %.0f @ %.2f (best bid) est. PnL $%.2f", C.R, C.X, side_label, shares, best_bid, pnl_est)
 
@@ -455,8 +468,18 @@ def cancel_market_orders(client, token_ids: set):
         log.error(" Error cancelling: %s", e)
 
 
-async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
-    """If one side > 72c and other side has 0 balance → cancel + sell filled side."""
+async def check_bail_out(
+    client,
+    ws_feed: WSBookFeed,
+    past_markets: dict,
+    btc_feed: "WSBtcPriceFeed | None" = None,
+):
+    """Si un lado supera BAIL_PRICE y el otro no llenó → cancel + sell.
+
+    Señales (en orden de ventaja temporal):
+    1. [BAIL-BTC]  — BTC movió >=BAIL_BTC_PCT% contra la posición (RTDS, más adelantada)
+    2. [BAIL-OUT]  — ask del lado ganador > BAIL_PRICE (libro CLOB, best_bid_ask push)
+    """
     for ts, info in list(past_markets.items()):
         if info.get("bailed") or info.get("redeemed"):
             continue
@@ -467,11 +490,47 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
         if info.get("closed"):
             continue
 
+        # ---- Señal 1: BTC price via RTDS ----
+        btc_bail_triggered = False
+        btc_bail_side: str | None = None
+
+        if btc_feed is not None and BAIL_BTC_PCT > 0:
+            btc_open = info.get("btc_open_price")
+            if btc_open and btc_open > 0:
+                btc_current = btc_feed.best_price()
+                if btc_current is not None:
+                    pct = (btc_current - btc_open) / btc_open * 100.0
+                    up_bal_cached = info.get("up_bal", -1)
+                    dn_bal_cached = info.get("dn_bal", -1)
+                    if up_bal_cached > 0.5 and dn_bal_cached == 0:
+                        if pct <= -BAIL_BTC_PCT:
+                            btc_bail_triggered = True
+                            btc_bail_side = "UP"
+                            log.warning(
+                                " %s[BAIL-BTC]%s BTC cayó %.2f%% desde apertura ($%.0f→$%.0f) "
+                                "— bail UP adelantado (límite=%.1f%%)",
+                                C.R, C.X, abs(pct), btc_open, btc_current, BAIL_BTC_PCT,
+                            )
+                    elif dn_bal_cached > 0.5 and up_bal_cached == 0:
+                        if pct >= BAIL_BTC_PCT:
+                            btc_bail_triggered = True
+                            btc_bail_side = "DN"
+                            log.warning(
+                                " %s[BAIL-BTC]%s BTC subió %.2f%% desde apertura ($%.0f→$%.0f) "
+                                "— bail DN adelantado (límite=%.1f%%)",
+                                C.R, C.X, pct, btc_open, btc_current, BAIL_BTC_PCT,
+                            )
+
+        # ---- Señal 2: precios CLOB (best_bid_ask push — caché directa sin expirar) ----
         up_ask = ws_feed.get_best_ask(up_token)
         dn_ask = ws_feed.get_best_ask(dn_token)
-        if up_ask is None or dn_ask is None:
-            continue
-        if up_ask <= BAIL_PRICE and dn_ask <= BAIL_PRICE:
+
+        clob_bail_needed = (
+            (up_ask is not None and up_ask > BAIL_PRICE) or
+            (dn_ask is not None and dn_ask > BAIL_PRICE)
+        )
+
+        if not btc_bail_triggered and not clob_bail_needed:
             continue
 
         try:
@@ -480,19 +539,44 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
         except Exception:
             continue
 
+        info["up_bal"] = up_bal
+        info["dn_bal"] = dn_bal
+
         bail = False
-        if dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
-            SESSION_STATS["bail_outs"] += 1
-            log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask>%.2f)", C.M, C.X, up_bal, BAIL_PRICE)
-            cancel_market_orders(client, {up_token, dn_token})
-            sell_at_bid(client, up_token, up_bal, "UP")
-            bail = True
-        elif up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
-            SESSION_STATS["bail_outs"] += 1
-            log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask>%.2f)", C.M, C.X, dn_bal, BAIL_PRICE)
-            cancel_market_orders(client, {up_token, dn_token})
-            sell_at_bid(client, dn_token, dn_bal, "DN")
-            bail = True
+
+        if btc_bail_triggered:
+            if btc_bail_side == "UP" and up_bal >= 0.5:
+                SESSION_STATS["bail_outs"] += 1
+                log.info(" %s[BAIL-BTC]%s Selling UP %.0f", C.R, C.X, up_bal)
+                cancel_market_orders(client, {up_token, dn_token})
+                sell_at_bid(client, up_token, up_bal, "UP")
+                bail = True
+            elif btc_bail_side == "DN" and dn_bal >= 0.5:
+                SESSION_STATS["bail_outs"] += 1
+                log.info(" %s[BAIL-BTC]%s Selling DN %.0f", C.R, C.X, dn_bal)
+                cancel_market_orders(client, {up_token, dn_token})
+                sell_at_bid(client, dn_token, dn_bal, "DN")
+                bail = True
+
+        if not bail and clob_bail_needed:
+            if dn_ask is not None and dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
+                SESSION_STATS["bail_outs"] += 1
+                if dn_ask > 0.90:
+                    log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f >> %.2f — mercado casi resuelto",
+                                C.R, C.X, dn_ask, BAIL_PRICE)
+                log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask=%.2f>%.2f)", C.M, C.X, up_bal, dn_ask, BAIL_PRICE)
+                cancel_market_orders(client, {up_token, dn_token})
+                sell_at_bid(client, up_token, up_bal, "UP")
+                bail = True
+            elif up_ask is not None and up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
+                SESSION_STATS["bail_outs"] += 1
+                if up_ask > 0.90:
+                    log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f >> %.2f — mercado casi resuelto",
+                                C.R, C.X, up_ask, BAIL_PRICE)
+                log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask=%.2f>%.2f)", C.M, C.X, dn_bal, up_ask, BAIL_PRICE)
+                cancel_market_orders(client, {up_token, dn_token})
+                sell_at_bid(client, dn_token, dn_bal, "DN")
+                bail = True
 
         if bail:
             info["bailed"] = True
@@ -872,9 +956,35 @@ async def run():
             log.warning("%s⚠ CTF allowance NO configurado — bail-out/SELL fallarán con 'not enough allowance'.%s", C.Y, C.X)
             log.warning("%s  Solución: python scripts/approve_allowance.py%s", C.Y, C.X)
     ws_feed = WSBookFeed()
+    btc_feed = WSBtcPriceFeed()
     placed_markets = set()
     past_markets = {}
     loop_count = 0
+
+    asyncio.create_task(btc_feed.start())
+
+    # market_resolved callback: dispara redeem inmediato sin esperar el intervalo
+    _redeem_now_flag: list[bool] = [False]
+
+    def _on_market_resolved(condition_id: str, winning_asset_id: str) -> None:
+        log.info(
+            " [WS] market_resolved (5m): condition=%s winner=%s — redeem inmediato",
+            condition_id[:16], winning_asset_id[:16] if winning_asset_id else "?",
+        )
+        for ts_key, info in past_markets.items():
+            mkt_cid = info.get("condition_id", "")
+            up_tok = info.get("up_token", "")
+            dn_tok = info.get("dn_token", "")
+            if (
+                (mkt_cid and mkt_cid == condition_id)
+                or winning_asset_id in (up_tok, dn_tok)
+            ):
+                if not info.get("closed"):
+                    info["closed"] = True
+                    log.info(" [WS] Mercado 5m ts=%d marcado como cerrado", ts_key)
+        _redeem_now_flag[0] = True
+
+    ws_feed.on_market_resolved = _on_market_resolved
 
     now = int(time.time())
     log.info("%sScanning recent 5m markets for redemption...%s", C.B, C.X)
@@ -890,6 +1000,7 @@ async def run():
                 "up_token": mkt["up_token"],
                 "dn_token": mkt["dn_token"],
                 "title": mkt.get("title", ""),
+                "condition_id": mkt.get("conditionId", ""),
             }
             placed_markets.add(scan_ts)
         except Exception:
@@ -932,7 +1043,11 @@ async def run():
             if up_bal > 0 or dn_bal > 0:
                 log.info(" %sAlready have position (UP=%.1f, DN=%.1f) — skipping%s", C.Y, up_bal, dn_bal, C.X)
                 placed_markets.add(ts)
-                past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
+                past_markets[ts] = {
+                    "redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
+                    "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
+                    "up_bal": -1, "dn_bal": -1,
+                }
                 continue
 
             try:
@@ -944,7 +1059,11 @@ async def run():
                 if existing:
                     log.info(" %sThis market already has %d order(s) on book — skipping%s", C.Y, len(existing), C.X)
                     placed_markets.add(ts)
-                    past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
+                    past_markets[ts] = {
+                        "redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
+                        "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
+                        "up_bal": -1, "dn_bal": -1,
+                    }
                     continue
                 live_asset_ids = {o["asset_id"] for o in live_orders
                                  if o.get("status") == "LIVE" and o.get("asset_id")}
@@ -986,13 +1105,26 @@ async def run():
                      C.G, placed, BUDGET_PER_MARKET, C.X)
 
             placed_markets.add(ts)
-            past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
+            _btc_open = btc_feed.best_price()
+            past_markets[ts] = {
+                "redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
+                "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
+                "btc_open_price": _btc_open,
+                "up_bal": -1, "dn_bal": -1,
+            }
+            if _btc_open:
+                log.info(" [BTC-FEED] Precio apertura BTC: $%.2f (umbral bail: %.1f%%)",
+                         _btc_open, BAIL_BTC_PCT)
 
-        await check_bail_out(client, ws_feed, past_markets)
+        await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
 
         if redeem_r_requested:
             redeem_r_requested = False
             log.info(" %sRedeem all (tecla r)...%s", C.Y, C.X)
+            await try_redeem_all(client, relayer, past_markets)
+        elif _redeem_now_flag[0]:
+            _redeem_now_flag[0] = False
+            log.info(" %sRedeem inmediato (market_resolved via WS)...%s", C.Y, C.X)
             await try_redeem_all(client, relayer, past_markets)
         for ts, info in past_markets.items():
             if info.get("bailed") or info.get("redeemed"):
