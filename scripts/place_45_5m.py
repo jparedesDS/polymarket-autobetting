@@ -961,10 +961,14 @@ def _short_market_title(title: str) -> str:
     return m.group(0) if m else title[:30]
 
 
-def _merge_positions(positions: list) -> list[dict]:
-    """Agrupa posiciones UP+DN del mismo mercado en una entrada por conditionId."""
+def _merge_positions(positions: list, slug_prefix: str = "btc-updown-5m") -> list[dict]:
+    """Agrupa posiciones UP+DN del mismo mercado. Filtra por slug_prefix (solo 5m)."""
     by_cid: dict[str, dict] = {}
     for p in positions:
+        # Filtrar: solo mercados cuyo slug empiece por slug_prefix
+        mslug = (p.get("marketSlug") or p.get("market_slug") or p.get("slug") or "").lower()
+        if slug_prefix and not mslug.startswith(slug_prefix):
+            continue
         cid = p.get("conditionId") or p.get("condition_id") or p.get("asset", "")
         if cid not in by_cid:
             by_cid[cid] = {
