@@ -1381,8 +1381,14 @@ async def run():
                     log.debug(" Exposure limit (%d markets) — skipping", MAX_MARKETS_EXPOSURE)
                     continue
                 clob_bal, _ = await get_collateral_balance_allowance(client)
-                if clob_bal >= 0 and clob_bal < MIN_WALLET_RESERVE + BUDGET_PER_MARKET:
-                    log.debug(" Wallet reserve: $%.2f < $%.0f + $%.2f — skipping", clob_bal, MIN_WALLET_RESERVE, BUDGET_PER_MARKET)
+                # El Kelly ya está limitado por MAX_MARKETS_EXPOSURE + BUDGET_PER_MARKET.
+                # Solo comprobamos buffer mínimo absoluto de $5 tras la apuesta.
+                _cash_needed = BUDGET_PER_MARKET + 5.0
+                if clob_bal >= 0 and clob_bal < _cash_needed:
+                    log.debug(
+                        " Cash insuficiente: $%.2f < $%.2f (budget $%.2f + buffer $5) — skipping",
+                        clob_bal, _cash_needed, BUDGET_PER_MARKET,
+                    )
                     continue
             except Exception:
                 pass
