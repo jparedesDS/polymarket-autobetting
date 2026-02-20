@@ -2,6 +2,12 @@
 
 Connects to Polymarket's CLOB WebSocket endpoint for live order book data.
 Falls back gracefully — the REST get_order_book() path remains available.
+
+Canales usados:
+  - book            : snapshot completo al suscribirse y tras cada trade
+  - price_change    : delta incremental de niveles
+  - best_bid_ask    : push directo del mejor bid/ask (custom_feature_enabled)
+  - market_resolved : evento cuando el mercado cierra (custom_feature_enabled)
 """
 
 from __future__ import annotations
@@ -10,26 +16,39 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
-# Polymarket docs: Market channel — send PING every 10s; server responds PONG. Else connection drops (~10s).
+# Polymarket docs: Market channel — send PING every 10s; server responds PONG.
 PING_INTERVAL_S = 10.0
-# Si no llegan updates para un token en este tiempo, el libro se considera stale (get_book devuelve None). 30 = detectar antes.
+# Si no llegan updates para un token en este tiempo, el libro se considera
+# stale y get_book devuelve None. best_bid_ask mantiene _best_ask separado
+# sin expirar, así check_bail_out nunca pierde el precio.
 IDLE_TIMEOUT_S = 15.0
 MAX_BACKOFF_S = 15.0
 
 
 class WSBookFeed:
-    """WebSocket-based order book feed with automatic reconnection."""
+    """WebSocket-based order book feed with automatic reconnection.
+
+    Novedades frente a la versión anterior:
+    - custom_feature_enabled=True → recibe best_bid_ask y market_resolved
+    - _best_ask/_best_bid: caché directa del push best_bid_ask (sin expirar)
+    - on_market_resolved: callback(condition_id, winning_asset_id) para redeem inmediato
+    """
 
     def __init__(self, url: str = WS_URL) -> None:
         self._url = url
         self._token_ids: list[str] = []
         self._books: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
         self._last_update_ts: Dict[str, float] = {}
+        # Caché directa de best_bid_ask (sin IDLE_TIMEOUT — último valor conocido)
+        self._best_ask: Dict[str, float] = {}
+        self._best_bid: Dict[str, float] = {}
+        # Callback opcional: se llama cuando llega market_resolved
+        self.on_market_resolved: Optional[Callable[[str, str], None]] = None
         self._ws: Any = None
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
@@ -52,7 +71,11 @@ class WSBookFeed:
         return book
 
     def get_best_bid(self, token_id: str) -> Optional[float]:
-        """Get best bid price from cached book."""
+        """Best bid: primero usa caché directa de best_bid_ask, luego el libro."""
+        # Caché directa (nunca expira — último valor conocido del push)
+        cached = self._best_bid.get(token_id)
+        if cached is not None:
+            return cached
         book = self.get_book(token_id)
         if not book or not book.get("bids"):
             return None
@@ -62,7 +85,15 @@ class WSBookFeed:
             return None
 
     def get_best_ask(self, token_id: str) -> Optional[float]:
-        """Get best ask price from cached book."""
+        """Best ask: primero usa caché directa de best_bid_ask, luego el libro.
+
+        La caché directa es clave para check_bail_out: si el libro CLOB queda
+        stale (IDLE_TIMEOUT_S) pero llegó un best_bid_ask push reciente, el
+        precio sigue disponible y el bail no se pierde.
+        """
+        cached = self._best_ask.get(token_id)
+        if cached is not None:
+            return cached
         book = self.get_book(token_id)
         if not book or not book.get("asks"):
             return None
@@ -163,21 +194,26 @@ class WSBookFeed:
         self._ws = None
 
     async def _send_subscribe(self, token_ids: list[str]) -> None:
-        """Send subscribe message for token IDs."""
+        """Suscribirse a token_ids con custom_feature_enabled=True.
+
+        Esto activa best_bid_ask y market_resolved en el mismo canal,
+        eliminando la necesidad de un segundo WS para detección rápida.
+        """
         if self._ws is None:
             return
         msg = {
             "assets_ids": token_ids,
             "type": "market",
+            "custom_feature_enabled": True,
         }
         try:
             await self._ws.send(json.dumps(msg))
-            logger.info("WS subscribed to %d tokens", len(token_ids))
+            logger.info("WS subscribed to %d tokens (custom_feature_enabled)", len(token_ids))
         except Exception as e:
             logger.warning("WS subscribe failed: %s", e)
 
     def _handle_message(self, msg: Any) -> None:
-        """Process a WS message: book snapshot or price_change delta."""
+        """Process a WS message."""
         if not isinstance(msg, dict):
             if isinstance(msg, list):
                 for m in msg:
@@ -190,6 +226,10 @@ class WSBookFeed:
             self._handle_book_snapshot(msg)
         elif event_type == "price_change":
             self._handle_price_change(msg)
+        elif event_type == "best_bid_ask":
+            self._handle_best_bid_ask(msg)
+        elif event_type == "market_resolved":
+            self._handle_market_resolved(msg)
         elif event_type == "tick_size_change":
             pass
         elif "market" in str(msg.get("type", "")):
@@ -273,3 +313,56 @@ class WSBookFeed:
 
         if size_float > 0:
             levels.append({"price": price_str, "size": str(size)})
+
+    def _handle_best_bid_ask(self, msg: dict) -> None:
+        """Cachea best_bid y best_ask directamente del push (sin IDLE_TIMEOUT).
+
+        Este evento llega cada vez que cambia el mejor precio en el libro, lo que
+        garantiza que check_bail_out siempre tenga el precio más reciente aunque
+        el libro CLOB completo esté stale.
+        """
+        asset_id = msg.get("asset_id", "")
+        if not asset_id:
+            return
+        try:
+            ask_raw = msg.get("best_ask")
+            bid_raw = msg.get("best_bid")
+            if ask_raw is not None:
+                ask = float(ask_raw)
+                if ask > 0:
+                    self._best_ask[asset_id] = ask
+            if bid_raw is not None:
+                bid = float(bid_raw)
+                if bid > 0:
+                    self._best_bid[asset_id] = bid
+            # También actualiza el timestamp para evitar expiración del libro
+            self._last_update_ts[asset_id] = time.time()
+            logger.debug(
+                "WS best_bid_ask: %s bid=%.3f ask=%.3f",
+                asset_id[:12],
+                self._best_bid.get(asset_id, 0),
+                self._best_ask.get(asset_id, 0),
+            )
+        except (TypeError, ValueError) as e:
+            logger.debug("WS best_bid_ask parse error: %s", e)
+
+    def _handle_market_resolved(self, msg: dict) -> None:
+        """Dispara on_market_resolved cuando un mercado cierra.
+
+        Permite al bot hacer redeem inmediatamente sin esperar el ciclo de polling.
+        msg contiene: market (condition_id), winning_asset_id, slug, etc.
+        """
+        condition_id = msg.get("market", "")
+        winning_asset_id = msg.get("winning_asset_id", "")
+        slug = msg.get("slug", "")
+        logger.info(
+            "WS market_resolved: condition=%s slug=%s winner=%s",
+            condition_id[:12] if condition_id else "?",
+            slug,
+            winning_asset_id[:12] if winning_asset_id else "?",
+        )
+        if self.on_market_resolved and condition_id:
+            try:
+                self.on_market_resolved(condition_id, winning_asset_id)
+            except Exception as e:
+                logger.warning("on_market_resolved callback error: %s", e)
