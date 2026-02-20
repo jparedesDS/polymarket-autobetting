@@ -194,9 +194,9 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     return (budget, shares_up, shares_down)
 
 
-def get_collateral_balance_allowance(client) -> tuple[float, float]:
-    """Saldo y allowance USDC en el CLOB. (balance_usd, allowance_usd)."""
-    try:
+async def get_collateral_balance_allowance(client) -> tuple[float, float]:
+    """Saldo y allowance USDC en el CLOB. Async para no bloquear el event loop."""
+    def _sync():
         from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
         bal = client.get_balance_allowance(
             BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=0)
@@ -204,6 +204,8 @@ def get_collateral_balance_allowance(client) -> tuple[float, float]:
         b = int(bal.get("balance", "0")) / 1e6
         a = int(bal.get("allowance", "0")) / 1e6
         return (b, a)
+    try:
+        return await asyncio.to_thread(_sync)
     except Exception:
         return (-1.0, -1.0)
 
@@ -391,9 +393,35 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
             log.warning(" %s[BUY]%s %s — no order ID", C.G, C.X, side_label)
     except Exception as e:
         SESSION_STATS["orders_failed"] += 1
-        _stat_error({"type": "place_order", "side": side_label, "error": f"{type(e).__name__}: {e}"})
-        log.error(" %s[BUY FAILED]%s %s", C.G, C.X, side_label)
+        err_msg = _simple_error(e)
+        _stat_error({"type": "place_order", "side": side_label, "error": err_msg})
+        log.error(" %s[BUY FAILED]%s %s — %s", C.G, C.X, side_label, err_msg)
     return None
+
+
+def _simple_error(e: Exception, max_len: int = 60) -> str:
+    """Mensaje de error accionable para órdenes (400 allowance/balance, 429, etc.)."""
+    code = getattr(e, "status_code", None)
+    raw  = getattr(e, "error_message", None)
+    if raw is not None and isinstance(raw, dict):
+        msg = raw.get("error") or raw.get("message") or raw.get("msg") or ""
+        msg = (msg or "").strip()
+    else:
+        msg = (raw if isinstance(raw, str) else None) or getattr(e, "message", None) or ""
+    if msg:
+        msg = msg.split("\n")[0].strip().replace("\r", "")[:80]
+    full = (msg + " " + str(e)).lower()
+    if code == 400:
+        if "allowance" in full:
+            return "400: insufficient allowance — approve USDC.e on Polymarket (Settings → Approve)"
+        if "balance" in full or "insufficient" in full:
+            return "400: insufficient balance — deposit USDC.e (must be USDC.e, not native USDC)"
+        return f"400: {msg or 'bad request'}"
+    if code == 429 or "429" in str(e) or "rate limit" in full:
+        return "429: rate limit — esperar antes de reintentar"
+    if code is not None:
+        return f"{code}: {msg or str(e)[:max_len]}"
+    return msg or f"{type(e).__name__}: {str(e)[:max_len]}"
 
 
 def _sell_error_hint(e: Exception) -> str:
@@ -442,13 +470,13 @@ def check_ctf_allowance(wallet_address: str) -> bool:
         return True  # Si no podemos verificar, asumimos OK
 
 
-def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
-    """Place a limit SELL at the current best bid. Returns order ID or None."""
+async def await sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
+    """Place a limit SELL at the current best bid. Returns order ID or None. Async para no bloquear el event loop."""
     from py_clob_client.order_builder.constants import SELL
     from py_clob_client.clob_types import OrderArgs, OrderType
 
     try:
-        book = client.get_order_book(token_id)
+        book = await asyncio.to_thread(client.get_order_book, token_id)
         if shares < 0.5:
             log.warning(" %s[SELL]%s %s — insufficient shares", C.R, C.X, side_label)
             return None
@@ -478,8 +506,8 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             side=SELL,
             expiration=int(time.time()) + 300,
         )
-        signed = client.create_order(order_args)
-        result = client.post_order(signed, OrderType.GTD)
+        signed = await asyncio.to_thread(client.create_order, order_args)
+        result = await asyncio.to_thread(client.post_order, signed, OrderType.GTD)
         oid = result.get("orderID", result.get("id", ""))
         if oid:
             SESSION_STATS["total_gain_estimate"] += pnl_est
@@ -495,16 +523,16 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
     return None
 
 
-def cancel_market_orders(client, token_ids: set):
-    """Cancel all live orders for the given token IDs."""
+async def await cancel_market_orders(client, token_ids: set):
+    """Cancel all live orders for the given token IDs. Async para no bloquear el event loop."""
     try:
-        orders = client.get_orders()
+        orders = await asyncio.to_thread(client.get_orders)
         to_cancel = [o["id"] for o in orders
                   if o.get("status") == "LIVE"
                   and o.get("asset_id") in token_ids
                   and "id" in o]
         if to_cancel:
-            client.cancel_orders(to_cancel)
+            await asyncio.to_thread(client.cancel_orders, to_cancel)
             log.info(" %sCancelled %d order(s)%s", C.Y, len(to_cancel), C.X)
     except Exception as e:
         _stat_error({"type": "cancel", "error": str(e)})
@@ -577,8 +605,8 @@ async def check_bail_out(
             continue
 
         try:
-            up_bal = check_token_balance(client, up_token)
-            dn_bal = check_token_balance(client, dn_token)
+            up_bal = await check_token_balance(client, up_token)
+            dn_bal = await check_token_balance(client, dn_token)
         except Exception:
             continue
 
@@ -591,14 +619,14 @@ async def check_bail_out(
             if btc_bail_side == "UP" and up_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 log.info(" %s[BAIL-BTC]%s Selling UP %.0f", C.R, C.X, up_bal)
-                cancel_market_orders(client, {up_token, dn_token})
-                sell_at_bid(client, up_token, up_bal, "UP")
+                await cancel_market_orders(client, {up_token, dn_token})
+                await sell_at_bid(client, up_token, up_bal, "UP")
                 bail = True
             elif btc_bail_side == "DN" and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 log.info(" %s[BAIL-BTC]%s Selling DN %.0f", C.R, C.X, dn_bal)
-                cancel_market_orders(client, {up_token, dn_token})
-                sell_at_bid(client, dn_token, dn_bal, "DN")
+                await cancel_market_orders(client, {up_token, dn_token})
+                await sell_at_bid(client, dn_token, dn_bal, "DN")
                 bail = True
 
         if not bail and clob_bail_needed:
@@ -608,8 +636,8 @@ async def check_bail_out(
                     log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f >> %.2f — mercado casi resuelto",
                                 C.R, C.X, dn_ask, BAIL_PRICE)
                 log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask=%.2f>%.2f)", C.M, C.X, up_bal, dn_ask, BAIL_PRICE)
-                cancel_market_orders(client, {up_token, dn_token})
-                sell_at_bid(client, up_token, up_bal, "UP")
+                await cancel_market_orders(client, {up_token, dn_token})
+                await sell_at_bid(client, up_token, up_bal, "UP")
                 bail = True
             elif up_ask is not None and up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
@@ -617,8 +645,8 @@ async def check_bail_out(
                     log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f >> %.2f — mercado casi resuelto",
                                 C.R, C.X, up_ask, BAIL_PRICE)
                 log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask=%.2f>%.2f)", C.M, C.X, dn_bal, up_ask, BAIL_PRICE)
-                cancel_market_orders(client, {up_token, dn_token})
-                sell_at_bid(client, dn_token, dn_bal, "DN")
+                await cancel_market_orders(client, {up_token, dn_token})
+                await sell_at_bid(client, dn_token, dn_bal, "DN")
                 bail = True
 
         if bail:
@@ -719,14 +747,16 @@ async def redeem_market(
         return False, err_code, None
 
 
-def check_token_balance(client, token_id: str) -> float:
-    """Check CTF token balance via CLOB API (returns shares)."""
-    from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
-    try:
+async def check_token_balance(client, token_id: str) -> float:
+    """Check CTF token balance via CLOB API (returns shares). Async para no bloquear el event loop."""
+    def _sync():
+        from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
         bal = client.get_balance_allowance(
             BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL, token_id=token_id, signature_type=0)
         )
         return int(bal.get("balance", "0")) / 1e6
+    try:
+        return await asyncio.to_thread(_sync)
     except Exception:
         return 0.0
 
@@ -760,8 +790,8 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                 info["closed"] = mkt["closed"]
                 if not mkt["closed"]:
                     continue
-            up_bal = check_token_balance(client, mkt["up_token"])
-            dn_bal = check_token_balance(client, mkt["dn_token"])
+            up_bal = await check_token_balance(client, mkt["up_token"])
+            dn_bal = await check_token_balance(client, mkt["dn_token"])
             if up_bal <= 0 and dn_bal <= 0:
                 info["redeemed"] = True
                 continue
@@ -824,8 +854,8 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if not mkt["closed"]:
                 continue
 
-        up_bal = check_token_balance(client, mkt["up_token"])
-        dn_bal = check_token_balance(client, mkt["dn_token"])
+        up_bal = await check_token_balance(client, mkt["up_token"])
+        dn_bal = await check_token_balance(client, mkt["dn_token"])
 
         if up_bal <= 0 and dn_bal <= 0:
             info["redeemed"] = True
@@ -958,16 +988,29 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     _bl(f" {C.Y}USDC.e {usdc_str:<9}{C.X}Pos: {n_mkts} ({C.Y}{pos_str}{C.X})  Total: {C.Y}${total:.2f}{C.X}")
 
     # Línea 2: stats órdenes/redeems
-    o_ok  = SESSION_STATS["orders_placed"]
-    o_err = SESSION_STATS["orders_failed"]
-    bails = SESSION_STATS.get("bail_outs", 0)
-    r_ok  = SESSION_STATS.get("redemptions", 0)
-    r_err = SESSION_STATS.get("redeem_failed", 0)
-    o_col = C.G if o_err == 0 else C.Y
-    r_col = C.C if r_err == 0 else C.Y
+    o_ok   = SESSION_STATS["orders_placed"]
+    o_err  = SESSION_STATS["orders_failed"]
+    bails  = SESSION_STATS.get("bail_outs", 0)
+    r_ok   = SESSION_STATS.get("redemptions", 0)
+    r_err  = SESSION_STATS.get("redeem_failed", 0)
+    o_col  = C.G if o_err == 0 else C.Y
+    r_col  = C.C if r_err == 0 else C.Y
     _bl(f" Buy: {o_col}{o_ok} ok {o_err} err{C.X}  Bail: {bails}  Redeem: {r_col}{r_ok} ok {r_err} err{C.X}")
 
-    # Línea 3: ciclo
+    # Línea 3: fill stats (para calibrar modelo Kelly)
+    entered  = SESSION_STATS.get("markets_entered", 0)
+    both     = SESSION_STATS.get("pairs_both_filled", 0)
+    one      = SESSION_STATS.get("pairs_one_filled", 0)
+    fill_pct = f"{both/entered*100:.0f}%" if entered > 0 else "—"
+    fill_col = C.G if both > one else (C.Y if both > 0 else C.R)
+    _bl(
+        f" Mercados entrados: {entered}  "
+        f"Par completo: {fill_col}{both}{C.X}  "
+        f"Single-leg: {one}  "
+        f"Fill rate: {fill_col}{fill_pct}{C.X}"
+    )
+
+    # Línea 4: ciclo
     _bl(f" Ciclo #{loop_count}  |  Next redeem: {next_redeem_s:.0f}s")
 
     # Errores NUEVOS desde el último summary
@@ -1037,7 +1080,7 @@ async def run():
         log.info(" %sConsola: pulsa **r** para Redeem all.%s\n", C.Y, C.X)
     # Balance CLOB + AUTO MIN_WALLET_RESERVE basado en Kelly
     clob_bal: float = 0.0
-    clob_bal, clob_allow = get_collateral_balance_allowance(client)
+    clob_bal, clob_allow = await get_collateral_balance_allowance(client)
     if clob_bal >= 0 and clob_allow >= 0:
         log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
         if KELLY_ENABLED and clob_bal > 0:
@@ -1155,8 +1198,8 @@ async def run():
             else:
                 await ws_feed.subscribe([mkt["up_token"], mkt["dn_token"]])
 
-            up_bal = check_token_balance(client, mkt["up_token"])
-            dn_bal = check_token_balance(client, mkt["dn_token"])
+            up_bal = await check_token_balance(client, mkt["up_token"])
+            dn_bal = await check_token_balance(client, mkt["dn_token"])
             if up_bal > 0 or dn_bal > 0:
                 log.info(" %sAlready have position (UP=%.1f, DN=%.1f) — skipping%s", C.Y, up_bal, dn_bal, C.X)
                 placed_markets.add(ts)
@@ -1168,7 +1211,7 @@ async def run():
                 continue
 
             try:
-                live_orders = client.get_orders()
+                live_orders = await asyncio.to_thread(client.get_orders)
                 market_tokens = {mkt["up_token"], mkt["dn_token"]}
                 existing = [o for o in live_orders
                             if o.get("status") == "LIVE"
@@ -1188,7 +1231,7 @@ async def run():
                 if markets_with_orders >= MAX_MARKETS_EXPOSURE:
                     log.info(" %sExposure limit (%d markets) — skipping%s", C.Y, MAX_MARKETS_EXPOSURE, C.X)
                     continue
-                clob_bal, _ = get_collateral_balance_allowance(client)
+                clob_bal, _ = await get_collateral_balance_allowance(client)
                 if clob_bal >= 0 and clob_bal < MIN_WALLET_RESERVE + BUDGET_PER_MARKET:
                     log.info(" %sWallet reserve: $%.2f < $%.0f + $%.2f — skipping%s", C.Y, clob_bal, MIN_WALLET_RESERVE, BUDGET_PER_MARKET, C.X)
                     continue
@@ -1299,7 +1342,7 @@ async def run():
         if loop_count % 80 == 0 and loop_count > 0:
             positions = await fetch_positions(wallet_address)
             _log_session_summary(wallet_address, positions, loop_count, 0)
-            clob_now, _ = get_collateral_balance_allowance(client)
+            clob_now, _ = await get_collateral_balance_allowance(client)
             if clob_now >= 0:
                 clob_bal = clob_now  # type: ignore[assignment]
 
