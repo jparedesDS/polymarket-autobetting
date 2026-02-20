@@ -162,6 +162,23 @@ _onchain_until_ts = 0.0
 MIN_WALLET_RESERVE = max(1.0, min(1000.0, float(os.getenv("PLACE_45_5M_MIN_WALLET_RESERVE", "50") or 50)))
 
 
+def _update_kelly_from_balance(bal: float) -> None:
+    """Recalcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN y MIN_WALLET_RESERVE
+    con el balance actual. Llámalo cada vez que clob_bal se refresque."""
+    global BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, MIN_WALLET_RESERVE
+    if not KELLY_ENABLED or bal <= 0:
+        return
+    raw_budget = bal * KELLY_FRACTION
+    budget = max(2.0, min(float(TOTAL_BUDGET), raw_budget))
+    budget = round(budget, 2)
+    BUDGET_PER_MARKET = budget
+    SHARES_UP   = max(1, int((budget * PCT_UP)   / PRICE))
+    SHARES_DOWN = max(1, int((budget * PCT_DOWN) / PRICE))
+    USABLE_BUDGET = budget * MAX_MARKETS_EXPOSURE
+    kelly_reserve_pct = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
+    MIN_WALLET_RESERVE = max(5.0, round(bal * kelly_reserve_pct, 2))
+
+
 def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     """Calcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN con Kelly empírico (5m).
 
@@ -1242,6 +1259,9 @@ async def run():
                     log.info(" %sExposure limit (%d markets) — skipping%s", C.Y, MAX_MARKETS_EXPOSURE, C.X)
                     continue
                 clob_bal, _ = await get_collateral_balance_allowance(client)
+                if clob_bal >= 0:
+                    # Recalcular Kelly con balance actual antes de apostar
+                    _update_kelly_from_balance(clob_bal)
                 # Comprobar si hay cash suficiente para este mercado.
                 # El Kelly ya está limitado por MAX_MARKETS_EXPOSURE + BUDGET_PER_MARKET.
                 # Aquí solo comprobamos que quede un buffer mínimo absoluto de $5 tras la apuesta.
@@ -1362,6 +1382,9 @@ async def run():
             clob_now, _ = await get_collateral_balance_allowance(client)
             if clob_now >= 0:
                 clob_bal = clob_now  # type: ignore[assignment]
+                _update_kelly_from_balance(clob_bal)
+                log.debug("[Kelly] Recalculado: budget=$%.2f UP=%d DN=%d reserve=$%.2f",
+                          BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, MIN_WALLET_RESERVE)
 
         await asyncio.sleep(LOOP_INTERVAL_SECONDS)
 

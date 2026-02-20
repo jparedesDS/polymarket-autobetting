@@ -305,6 +305,23 @@ async def get_market_info(slug: str) -> dict:
         }
 
 
+def _update_kelly_from_balance(bal: float) -> None:
+    """Recalcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN y MIN_WALLET_RESERVE
+    con el balance actual. Llámalo cada vez que clob_bal se refresque."""
+    global BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, MIN_WALLET_RESERVE
+    if not KELLY_ENABLED or bal <= 0:
+        return
+    raw_budget = bal * KELLY_FRACTION
+    budget = max(5.0, min(float(TOTAL_BUDGET), raw_budget))
+    budget = round(budget, 2)
+    BUDGET_PER_MARKET = budget
+    SHARES_UP   = max(1, int((budget * PCT_UP)   / PRICE))
+    SHARES_DOWN = max(1, int((budget * PCT_DOWN) / PRICE))
+    USABLE_BUDGET = budget * MAX_MARKETS_EXPOSURE
+    kelly_reserve_pct = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
+    MIN_WALLET_RESERVE = max(5.0, round(bal * kelly_reserve_pct, 2))
+
+
 def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     """Calcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN usando Kelly empírico.
 
@@ -1381,6 +1398,9 @@ async def run():
                     log.debug(" Exposure limit (%d markets) — skipping", MAX_MARKETS_EXPOSURE)
                     continue
                 clob_bal, _ = await get_collateral_balance_allowance(client)
+                if clob_bal >= 0:
+                    # Recalcular Kelly con balance actual antes de apostar
+                    _update_kelly_from_balance(clob_bal)
                 # El Kelly ya está limitado por MAX_MARKETS_EXPOSURE + BUDGET_PER_MARKET.
                 # Solo comprobamos buffer mínimo absoluto de $5 tras la apuesta.
                 _cash_needed = BUDGET_PER_MARKET + 5.0
@@ -1513,10 +1533,13 @@ async def run():
             positions = await fetch_positions(wallet_address)
             next_redeem_s = max(0, (REDEEM_INTERVAL or 0) - (now_f - last_redeem_ts))
             _log_session_summary(wallet_address, positions, loop_count, next_redeem_s)
-            # Actualizar dashboard y variable local de balance CLOB
+            # Actualizar dashboard y variable local de balance CLOB + recalcular Kelly
             clob_now, _ = await get_collateral_balance_allowance(client)
             if clob_now >= 0:
                 clob_bal = clob_now  # type: ignore[assignment]
+                _update_kelly_from_balance(clob_bal)
+                log.debug("[Kelly] Recalculado: budget=$%.2f UP=%d DN=%d reserve=$%.2f",
+                          BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, MIN_WALLET_RESERVE)
             _dashboard.update_wallet(clob=clob_now if clob_now >= 0 else -1.0)
             _dashboard.update_stats(
                 orders_placed=SESSION_STATS["orders_placed"],
