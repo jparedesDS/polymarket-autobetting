@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -326,6 +327,23 @@ def _center(line: str, width: int = 30) -> str:
     return " " * pad + line
 
 
+_RE_MARKET_TIME = re.compile(r"\d{1,2}:\d{2}\s*[AP]M\s*[-–]\s*\d{1,2}:\d{2}\s*[AP]M", re.IGNORECASE)
+_RE_TIMEFRAME   = re.compile(r"(btc[- _]updown[- _])?(15m|5m)", re.IGNORECASE)
+
+
+def _market_label_from_title(title: str) -> str:
+    """Extrae 'H:MMam–H:MMam' del título. Si no hay hora, devuelve título recortado."""
+    m = _RE_MARKET_TIME.search(title)
+    if m:
+        raw = m.group(0)
+        # Normalizar a formato compacto "1:45PM–2:00PM"
+        raw = re.sub(r"\s*[-–]\s*", "–", raw).replace(" ", "")
+        return raw
+    # Fallback: quitar prefijos comunes de BTC
+    clean = re.sub(r"(?i)will bitcoin (go )?(up|down) (from|to) ", "", title).strip()
+    return clean[:20] or title[:20]
+
+
 async def build_dashboard_text_async() -> str:
     """Dashboard: title, wallet, USDC.e, POL, positions summary."""
     wallet = get_wallet_address()
@@ -356,50 +374,64 @@ async def build_dashboard_text_async() -> str:
     if total_balance_usd >= 0 and ROI_GENERAL_BASELINE_USD > 0:
         roi_general_pct = 100.0 * (total_balance_usd - ROI_GENERAL_BASELINE_USD) / ROI_GENERAL_BASELINE_USD
 
-    wallet_short = f"{wallet[:8]}…{wallet[-6:]}" if wallet and len(wallet) > 18 else (wallet or "—")
-    usdc_str = f"${usdc:,.2f}" if usdc >= 0 else "—"
-    pol_str = f"{pol:,.4f} POL" if pol >= 0 else "—"
+    now_madrid  = _now_madrid()
+    date_str    = now_madrid.strftime("%d %b %Y")
+    time_str    = now_madrid.strftime("%H:%M:%S")
 
-    # Línea Pos: "Pos 6 · ~140 sh · -66.92% · Total: ~$72.39"
-    pos_parts = [f"Pos {len(positions)}", f"~{total_size:.0f} sh"]
-    if roi_24h_pct is not None:
-        pos_parts.append(f"{roi_24h_pct:+.2f}%")
-    pos_parts.append(f"Total: ~${total_value:,.2f}")
-    pos_str = " · ".join(pos_parts)
+    wallet_short = f"`{wallet[:8]}…{wallet[-6:]}`" if wallet and len(wallet) > 18 else f"`{wallet}`" if wallet else "—"
+    usdc_str  = f"${usdc:,.2f}"  if usdc >= 0 else "—"
+    pol_str   = f"{pol:.4f} POL" if pol  >= 0 else "—"
+    pos_val_s = f"${total_value:,.2f}"
+    total_s   = f"${total_balance_usd:,.2f}" if usdc >= 0 else pos_val_s
 
-    # TOTAL (Balance): ROI 24h (resets 00:00 Madrid), ROI general (fixed baseline), USD balance
-    parts = []
-    if roi_24h_pct is not None:
-        parts.append(f"ROI 24h: {roi_24h_pct:+.2f}%")
-    if roi_general_pct is not None:
-        parts.append(f"ROI since {ROI_GENERAL_DATE_LABEL}: {roi_general_pct:+.2f}%")
-    parts.append(f"${total_balance_usd:,.2f}")
-    total_line = " · ".join(parts)
+    # ─── ROI strings ──────────────────────────────────────────────────────────
+    def _roi_line(pct: float | None, label: str) -> str:
+        if pct is None:
+            return ""
+        arrow = "▲" if pct >= 0 else "▼"
+        sign  = "+" if pct >= 0 else ""
+        return f"  {arrow} {label:<14} *{sign}{pct:.2f}%*"
 
-    # Escape Markdown en partes dinámicas
-    wallet_short = _escape_md(wallet_short)
-    usdc_str = _escape_md(usdc_str)
-    pol_str = _escape_md(pol_str)
-    pos_str = _escape_md(pos_str)
-    total_line = _escape_md(total_line)
+    roi_24h_line  = _roi_line(roi_24h_pct,     "Hoy (24h)")
+    roi_gen_line  = _roi_line(roi_general_pct, f"Desde {ROI_GENERAL_DATE_LABEL}")
 
-    updated_at = _escape_md(_now_madrid().strftime("%H:%M:%S"))
+    # ─── Ensamblado ───────────────────────────────────────────────────────────
+    DIV  = "━━━━━━━━━━━━━━━━━━━━━━━"
+    div2 = "─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─"
+
     lines = [
         f"{E['chart']} **Dashboard**",
+        f"_{_escape_md(date_str)} · {time_str} Madrid_",
         "",
         f"{E['wallet']} {wallet_short}",
-        f"{E['pos']} {pos_str}",
         "",
-        f"{E['money']} **USDC.e** (MetaMask)",
-        usdc_str,
+        DIV,
+        f"  {E['money']} **Balance**",
+        f"  USDC.e        {_escape_md(usdc_str)}",
+        f"  Posiciones    {_escape_md(pos_val_s)}",
+        f"  {E['gas']} POL (gas)   {_escape_md(pol_str)}",
+        f"  {div2}",
+        f"  🏦 **Total        {_escape_md(total_s)}**",
         "",
-        f"{E['gas']} **POL** (Polygon, gas)",
-        pol_str,
+    ]
+
+    if roi_24h_line or roi_gen_line:
+        lines += [
+            DIV,
+            f"  {E['market']} **Rendimiento**",
+        ]
+        if roi_24h_line:
+            lines.append(roi_24h_line)
+        if roi_gen_line:
+            lines.append(roi_gen_line)
+        lines.append("")
+
+    lines += [
+        DIV,
+        f"  {E['pos']} **Posiciones abiertas**",
+        f"  {len(positions)} pos  ·  ~{total_size:.0f} sh  ·  {_escape_md(pos_val_s)}",
         "",
-        "**TOTAL (Balance)**",
-        total_line,
-        "",
-        f"{E['refresh']} _Updated {updated_at} (Madrid)_",
+        f"{E['refresh']} _Actualizado {time_str}_",
     ]
     return "\n".join(lines)
 
@@ -422,7 +454,7 @@ def _group_positions_by_market(positions: list) -> list[tuple[str, list[tuple[di
 
 
 async def build_positions_text_async(positions: list | None = None) -> str:
-    """Posiciones agrupadas por mercado (1 fila = 1 mercado UP+DOWN). Valor y ROI combinados."""
+    """Posiciones agrupadas por mercado, etiqueta de hora como en consola."""
     if positions is None:
         wallet = get_wallet_address()
         positions = await fetch_positions(wallet)
@@ -430,37 +462,54 @@ async def build_positions_text_async(positions: list | None = None) -> str:
         wallet = get_wallet_address()
         wallet_short = f"{wallet[:8]}…{wallet[-6:]}" if wallet and len(wallet) > 18 else (wallet or "—")
         return (
-            f"{E['list']} Pos\n\n"
-            f"{E['warn']} No positions.\n"
-            f"Wallet: {wallet_short}\n"
-            "Tip: check `COPY_TRADER_PROXY_WALLET` / `POLYMARKET_PRIVATE_KEY` in .env."
+            f"{E['list']} **Posiciones**\n\n"
+            f"{E['warn']} Sin posiciones abiertas.\n"
+            f"Wallet: `{wallet_short}`\n"
+            "_Tip: comprueba COPY\\_TRADER\\_PROXY\\_WALLET en .env_"
         )
 
-    groups = _group_positions_by_market(positions[:40])
-    lines = [f"{E['list']} Pos ({len(groups)} mercados)", ""]
-    for num, (title, group) in enumerate(groups, 1):
+    groups      = _group_positions_by_market(positions[:40])
+    total_all   = 0.0
+    group_data  = []
+
+    for title, group in groups:
+        label       = _market_label_from_title(title)
         total_value = 0.0
-        total_cost = 0.0
-        parts = []
+        total_cost  = 0.0
+        legs        = []
         for p, _ in group:
             v = _safe_float(p.get("currentValue"))
             if v <= 0:
                 v = _safe_float(p.get("size")) * _safe_float(p.get("avgPrice"), 0.5)
             pnl = _safe_float(p.get("cashPnl"))
             total_value += v
-            total_cost += v - pnl
-            size = _safe_float(p.get("size"), 0)
-            outcome = (p.get("outcome") or p.get("side") or "?").upper()[:4]
-            parts.append(f"{outcome} {size:.0f}")
-        roi_pct = (100.0 * (total_value - total_cost) / total_cost) if total_cost and total_cost > 0 else 0.0
-        emoji = E["profit_up"] if roi_pct >= 0 else E["profit_dn"]
-        val_str = f"{total_value:.0f}$" if total_value >= 10 else f"{total_value:.2f}$"
-        roi_str = f"({roi_pct:+.1f}%)"
-        leg_str = " · ".join(parts)
-        lines.append(f"{emoji} {num}. {title[:36]}")
-        lines.append(f"     —   {val_str} {roi_str}  ·  {leg_str} sh")
+            total_cost  += v - pnl
+            size    = _safe_float(p.get("size"), 0)
+            outcome = (p.get("outcome") or p.get("side") or "?").upper()[:2]
+            avg     = _safe_float(p.get("avgPrice"))
+            avg_s   = f"@{avg:.2f}" if avg > 0 else ""
+            legs.append(f"{outcome} {size:.0f}{avg_s}")
+        roi_pct   = (100.0 * (total_value - total_cost) / total_cost) if total_cost > 0 else 0.0
+        total_all += total_value
+        group_data.append((label, total_value, roi_pct, legs))
+
+    DIV = "━━━━━━━━━━━━━━━━━━━━━━━"
+    lines = [
+        f"{E['list']} **Posiciones** · {len(groups)} mercados · ${total_all:,.2f}",
+        DIV,
+    ]
+    for label, val, roi, legs in group_data:
+        emoji   = E["profit_up"] if roi >= 0 else E["profit_dn"]
+        sign    = "+" if roi >= 0 else ""
+        val_s   = f"${val:,.2f}"
+        roi_s   = f"{sign}{roi:.1f}%"
+        leg_str = "  ·  ".join(legs)
+        lines.append(f"{emoji}  *{label}*   {val_s}  ({roi_s})")
+        lines.append(f"     {leg_str} sh")
+        lines.append("")
+
     if len(positions) > 40:
-        lines.append(f"\n+{len(positions) - 40} posiciones más")
+        lines.append(f"_+{len(positions) - 40} posiciones más_")
     return "\n".join(lines)
 
 
