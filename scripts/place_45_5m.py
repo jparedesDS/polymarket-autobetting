@@ -27,6 +27,7 @@ from src.bot.colores import C
 from src.bot.ws_book_feed import WSBookFeed
 from src.bot.ws_btc_price_feed import WSBtcPriceFeed
 from src.polygon_rpc import get_polygon_w3
+from src.utils.alerts import push_alert as _alert
 
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
@@ -634,16 +635,19 @@ async def check_bail_out(
         info["dn_bal"] = dn_bal
 
         bail = False
+        _title_short = info.get("title", "")[:35] or f"ts={ts}"
 
         if btc_bail_triggered:
             if btc_bail_side == "UP" and up_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
+                _alert(f"🔴 [5m] BAIL-BTC UP {up_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling UP %.0f", C.R, C.X, up_bal)
                 await cancel_market_orders(client, {up_token, dn_token})
                 await sell_at_bid(client, up_token, up_bal, "UP")
                 bail = True
             elif btc_bail_side == "DN" and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
+                _alert(f"🔴 [5m] BAIL-BTC DN {dn_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling DN %.0f", C.R, C.X, dn_bal)
                 await cancel_market_orders(client, {up_token, dn_token})
                 await sell_at_bid(client, dn_token, dn_bal, "DN")
@@ -652,6 +656,7 @@ async def check_bail_out(
         if not bail and clob_bail_needed:
             if dn_ask is not None and dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
+                _alert(f"🔴 [5m] BAIL-OUT UP {up_bal:.0f}sh (DN ask={dn_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if dn_ask > 0.90:
                     log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f >> %.2f — mercado casi resuelto",
                                 C.R, C.X, dn_ask, BAIL_PRICE)
@@ -661,6 +666,7 @@ async def check_bail_out(
                 bail = True
             elif up_ask is not None and up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
+                _alert(f"🔴 [5m] BAIL-OUT DN {dn_bal:.0f}sh (UP ask={up_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if up_ask > 0.90:
                     log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f >> %.2f — mercado casi resuelto",
                                 C.R, C.X, up_ask, BAIL_PRICE)
@@ -671,6 +677,9 @@ async def check_bail_out(
 
         if bail:
             info["bailed"] = True
+            # Alerta adicional si hay racha de bails (≥3 consecutivos)
+            if SESSION_STATS["bail_outs"] >= 3 and SESSION_STATS["bail_outs"] % 3 == 0:
+                _alert(f"🚨 [5m] Racha de {SESSION_STATS['bail_outs']} bail-outs en esta sesión — considera pausar y revisar", "error", "place_45_5m")
 
 
 async def redeem_market(
@@ -1113,13 +1122,27 @@ async def run():
                 KELLY_FRACTION * 100, MAX_MARKETS_EXPOSURE,
             )
         recommended = BUDGET_PER_MARKET
-        if clob_allow == 0.0:
+        _auto_approve_enabled = os.getenv("PLACE_45_5M_AUTO_APPROVE", "false").strip().lower() in ("true", "1", "yes")
+        if clob_allow == 0.0 and _auto_approve_enabled:
+            log.warning("%s[AUTO-APPROVE] Allowance=0, intentando auto-aprobación on-chain...%s", C.Y, C.X)
+            try:
+                from src.utils.auto_approve import ensure_allowances
+                _pk = _get_private_key()
+                _ok = await ensure_allowances(_pk, log)
+                if _ok:
+                    clob_bal, clob_allow = await get_collateral_balance_allowance(client)
+                    log.info("%s[AUTO-APPROVE] ✓ Allowance ahora $%.2f — listo para operar%s", C.G, clob_allow, C.X)
+                else:
+                    log.error("%s[AUTO-APPROVE] ✗ Fallo — verifica POL gas y conexión Polygon%s", C.R, C.X)
+            except Exception as _ae:
+                log.error("%s[AUTO-APPROVE] Error: %s%s", C.R, _ae, C.X)
+        elif clob_allow == 0.0:
             log.error(
                 "%s⛔ ALLOWANCE = $0 — CLOB no puede gastar USDC.e. "
-                "Las órdenes FALLARÁN hasta que apruebes:%s",
+                "Activa AUTO_APPROVE o ejecuta:%s",
                 C.R, C.X,
             )
-            log.error("%s  → python scripts/approve_allowance.py  (o Polymarket → Settings → Approve)%s", C.R, C.X)
+            log.error("%s  → PLACE_45_5M_AUTO_APPROVE=true en .env  (o python scripts/approve_allowance.py)%s", C.R, C.X)
         elif clob_bal < 5.0 or clob_allow < 5.0:
             log.warning(
                 "Minimum to place orders: $5 balance + $5 allowance (recommended $%.0f+). Wallet may be insufficient.",

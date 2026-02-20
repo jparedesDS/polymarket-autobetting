@@ -1339,8 +1339,38 @@ def main():
         app.add_handler(CallbackQueryHandler(button))
         app.add_error_handler(error_handler)
 
+        # --- Job periódico: enviar alertas pendientes de los bots ---
+        _alert_chat_ids: list[int] = []
+        _raw_ids = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip()
+        if _raw_ids:
+            for _cid in _raw_ids.split(","):
+                try:
+                    _alert_chat_ids.append(int(_cid.strip()))
+                except ValueError:
+                    pass
+
+        if _alert_chat_ids:
+            _LEVEL_EMOJI = {"info": "ℹ️", "warn": "⚠️", "error": "🔴", "critical": "🚨"}
+
+            async def _send_pending_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
+                from src.utils.alerts import read_pending_alerts
+                pending = read_pending_alerts(mark_sent=True)
+                for entry in pending:
+                    emoji = _LEVEL_EMOJI.get(entry.get("level", "info"), "ℹ️")
+                    text = f"{emoji} {entry.get('msg', '')}"
+                    for cid in _alert_chat_ids:
+                        try:
+                            await context.bot.send_message(chat_id=cid, text=text)
+                        except Exception:
+                            pass
+
+            app.job_queue.run_repeating(_send_pending_alerts, interval=15, first=10,
+                                        name="alert_poller")
+            log.info("Alert poller activo — revisando alertas cada 15s para %d chat(s)", len(_alert_chat_ids))
+        else:
+            log.info("TELEGRAM_ALLOWED_CHAT_IDS no configurado — alertas push desactivadas")
+
         log.info("Telegram bot active. Send /start in Telegram.")
-        # drop_pending_updates=True: no procesar updates viejos al arrancar (evita bucles de reinicio)
         app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
     except KeyboardInterrupt:
         log.info("Telegram bot stopped (Ctrl+C).")
