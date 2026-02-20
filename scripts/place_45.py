@@ -484,6 +484,12 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
     return None
 
 
+# Bid mínimo aceptable en bail-out. Si el bid cae por debajo de este valor,
+# el mercado ya se ha decidido casi al 100% y la posición vale cero. Aún vendemos
+# para recuperar lo poco que quede, pero logueamos un ALERTA.
+MIN_BAIL_BID = float(os.getenv("PLACE_45_MIN_BAIL_BID", "0.04"))
+
+
 def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
     """Place a limit SELL at the current best bid. Returns order ID or None."""
     from py_clob_client.order_builder.constants import SELL
@@ -496,15 +502,29 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             return None
         if not book.bids:
             SESSION_STATS["errors"].append({"type": "sell_no_bids", "side": side_label})
-            log.warning(" [SELL] %s — no bids", side_label)
+            log.warning(" [SELL] %s — no bids (posición expirará a $0)", side_label)
             return None
         best_bid = float(book.bids[0].price)
         if best_bid <= 0:
             log.warning(" [SELL] %s — invalid bid", side_label)
             return None
+
         cost_est = shares * PRICE
-        pnl_est = (best_bid - PRICE) * shares
-        log.info(" [SELL] %s %.0f @ %.2f (best bid) est. PnL $%.2f", side_label, shares, best_bid, pnl_est)
+        pnl_est  = (best_bid - PRICE) * shares
+
+        # Bail tardío: el mercado ya se ha decidido, el bid colapsó
+        if best_bid < MIN_BAIL_BID:
+            log.warning(
+                " %s[BAIL TARDÍO]%s %s bid=%.3f < mín %.2f — mercado ya resuelto (~%.0f%% perdido). "
+                "Vendiendo igual para recuperar $%.2f.",
+                C.R, C.X, side_label, best_bid, MIN_BAIL_BID,
+                abs(pnl_est / cost_est * 100) if cost_est > 0 else 0,
+                best_bid * shares,
+            )
+            log.debug("[BAIL_LATE] side=%s bid=%.3f shares=%.0f recovery=$%.2f",
+                      side_label, best_bid, shares, best_bid * shares)
+        else:
+            log.info(" [SELL] %s %.0f @ %.2f (best bid) est. PnL $%.2f", side_label, shares, best_bid, pnl_est)
         log.debug("[BAIL_SELL] side=%s shares=%.0f bid=%.2f cost_est=$%.2f pnl_est=$%.2f",
                   side_label, shares, best_bid, cost_est, pnl_est)
 
@@ -599,8 +619,12 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
         # DN expensive (DN winning) + we only hold UP (DN unfilled) → sell UP
         if dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
             SESSION_STATS["bail_outs"] += 1
-            log.info(" [BAIL-OUT] Selling UP %.0f (DN ask>%.2f)", up_bal, BAIL_PRICE)
-            log.debug("[BAIL_OUT] reason=DN_winning ts=%d up_bal=%.0f", ts, up_bal)
+            # Advertir si el precio ya está muy por encima del threshold (bail tardío)
+            if dn_ask > 0.90:
+                log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f >> %.2f — mercado casi resuelto, UP bid puede ser ~$0",
+                            C.R, C.X, dn_ask, BAIL_PRICE)
+            log.info(" [BAIL-OUT] Selling UP %.0f (DN ask=%.2f>%.2f)", up_bal, dn_ask, BAIL_PRICE)
+            log.debug("[BAIL_OUT] reason=DN_winning ts=%d up_bal=%.0f dn_ask=%.3f", ts, up_bal, dn_ask)
             _dashboard.push_event(f"BAIL-OUT → SELL UP {up_bal:.0f} (DN ask={dn_ask:.2f}>{BAIL_PRICE:.2f})", kind="bail")
             cancel_market_orders(client, {up_token, dn_token})
             sell_at_bid(client, up_token, up_bal, "UP")
@@ -608,8 +632,11 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
         # UP expensive (UP winning) + we only hold DN (UP unfilled) → sell DN
         elif up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
             SESSION_STATS["bail_outs"] += 1
-            log.info(" [BAIL-OUT] Selling DN %.0f (UP ask>%.2f)", dn_bal, BAIL_PRICE)
-            log.debug("[BAIL_OUT] reason=UP_winning ts=%d dn_bal=%.0f", ts, dn_bal)
+            if up_ask > 0.90:
+                log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f >> %.2f — mercado casi resuelto, DN bid puede ser ~$0",
+                            C.R, C.X, up_ask, BAIL_PRICE)
+            log.info(" [BAIL-OUT] Selling DN %.0f (UP ask=%.2f>%.2f)", dn_bal, up_ask, BAIL_PRICE)
+            log.debug("[BAIL_OUT] reason=UP_winning ts=%d dn_bal=%.0f up_ask=%.3f", ts, dn_bal, up_ask)
             _dashboard.push_event(f"BAIL-OUT → SELL DN {dn_bal:.0f} (UP ask={up_ask:.2f}>{BAIL_PRICE:.2f})", kind="bail")
             cancel_market_orders(client, {up_token, dn_token})
             sell_at_bid(client, dn_token, dn_bal, "DN")
@@ -619,8 +646,14 @@ async def check_bail_out(client, ws_feed: WSBookFeed, past_markets: dict):
             info["bailed"] = True
 
 
-async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> tuple[bool, str | None]:
-    """Redeem resolved positions via gasless relayer. Returns (ok, err_code); err_code '429' = rate limit."""
+async def redeem_market(relayer, condition_id: str, neg_risk: bool,
+                        pending_tx_id: str | None = None) -> tuple[bool, str | None, str | None]:
+    """Redeem resolved positions via gasless relayer.
+    Returns (ok, err_code, tx_id).
+    - ok=True  → redeemed.
+    - err_code='429' → rate limit.
+    - ok=False, tx_id set → sent but timed out; caller should track tx_id and retry status next cycle.
+    """
     from web3 import Web3
     from eth_abi import encode
     from py_builder_relayer_client.models import SafeTransaction, OperationType
@@ -646,27 +679,39 @@ async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> tuple[boo
     calldata = "0x" + (selector + params).hex()
     tx = SafeTransaction(to=target, operation=OperationType.Call, data=calldata, value="0")
 
-    try:
-        resp = relayer.execute([tx], "Redeem positions")
-        log.info(" [REDEEM] Sent: %s (1 tx)", resp.transaction_id)
+    # Número de intentos de estado: 60 × poll_interval (default 1 s = 60 s total)
+    MAX_POLL = 60
 
-        for _ in range(20):
+    try:
+        # Si ya teníamos un tx_id pendiente del ciclo anterior, solo verificar estado
+        if pending_tx_id:
+            tx_id = pending_tx_id
+            log.debug("[REDEEM] Verificando tx pendiente %s", tx_id)
+        else:
+            resp = relayer.execute([tx], "Redeem positions")
+            tx_id = resp.transaction_id
+            log.info(" [REDEEM] Sent: %s (1 tx)", tx_id)
+
+        for _ in range(MAX_POLL):
             await asyncio.sleep(REDEEM_STATUS_POLL_INTERVAL)
-            status = relayer.get_transaction(resp.transaction_id)
+            status = relayer.get_transaction(tx_id)
             if isinstance(status, list):
                 status = status[0]
             state = status.get("state", "")
             if "CONFIRMED" in state:
                 log.info(" %s[REDEEM]%s Confirmed", C.REDEEM, C.X)
-                return True, None
+                return True, None, None
             if "FAILED" in state or "INVALID" in state:
                 err = (status.get("errorMsg") or status.get("error") or "unknown")[:55]
                 SESSION_STATS["errors"].append({"type": "redeem_failed", "error": err})
                 log.error(" [REDEEM FAILED] — %s", err)
-                return False, None
-        SESSION_STATS["errors"].append({"type": "redeem_timeout", "error": "timeout"})
-        log.warning(" [REDEEM] Timeout")
-        return False, None
+                return False, None, None
+
+        # Timeout: devolvemos el tx_id para que el caller lo reintente sin re-enviar
+        SESSION_STATS["errors"].append({"type": "redeem_timeout", "error": f"timeout tx={tx_id[:16]}"})
+        log.warning(" [REDEEM] Timeout esperando confirmación — reintentando estado en el próximo ciclo (tx=%s)", tx_id[:16])
+        return False, None, tx_id
+
     except Exception as e:
         err_text = _simple_error(e)
         SESSION_STATS["errors"].append({"type": "redeem", "error": err_text})
@@ -676,7 +721,7 @@ async def redeem_market(relayer, condition_id: str, neg_risk: bool) -> tuple[boo
         else:
             log.error(" [REDEEM ERROR] — %s", err_text)
         log.debug("[ERROR] redeem_market: %s\n%s", e, traceback.format_exc())
-        return False, err_code
+        return False, err_code, None
 
 
 def check_token_balance(client, token_id: str) -> float:
@@ -812,15 +857,25 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                   slug, up_bal, dn_bal, cost_est, gain_est)
 
         attempted += 1
-        ok, err_code = await redeem_market(relayer, mkt["conditionId"], mkt.get("neg_risk", False))
+        pending_tx = info.get("pending_tx_id")  # tx enviado en ciclo anterior pero no confirmado aún
+        ok, err_code, new_tx_id = await redeem_market(
+            relayer, mkt["conditionId"], mkt.get("neg_risk", False),
+            pending_tx_id=pending_tx,
+        )
         if ok:
             SESSION_STATS["redemptions"] += 1
             SESSION_STATS["total_gain_estimate"] += gain_est
             info["redeemed"] = True
+            info.pop("pending_tx_id", None)
             redeemed.append(ts)
             redeemed_this_run += 1
             log.info(" %s[REDEEM]%s gain=$%.2f | total est=$%.2f (1 tx)", C.REDEEM, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
+        elif new_tx_id:
+            # Timeout: la tx está en vuelo — guardar ID para verificar en el próximo ciclo sin re-enviar
+            info["pending_tx_id"] = new_tx_id
+            log.debug("[REDEEM] tx pendiente guardado: %s", new_tx_id[:20])
         else:
+            info.pop("pending_tx_id", None)
             SESSION_STATS["redeem_failed"] += 1
             if err_code == "429" and AUTO_ONCHAIN_ON_429:
                 _use_onchain_next_redeem_pass = True
