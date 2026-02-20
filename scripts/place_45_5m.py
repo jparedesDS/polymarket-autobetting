@@ -138,6 +138,9 @@ USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 MAX_REDEEMS_PER_RUN = max(0, int(os.getenv("PLACE_45_5M_MAX_REDEEMS_PER_RUN", "0") or 0))
 # Delay entre cada redeem en la misma pasada (evitar 429: relayer 25/min). 0 = desactivado. Recomendado 3.
 RELAYER_DELAY_BETWEEN_REDEEMS = max(0.0, float(os.getenv("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", "0") or 0))
+# Segundos entre pasadas de redeem (5m: 30s — mercados cierran cada 5min).
+# Sin este intervalo, try_redeem_all se llama cada 0.25s → docenas de calls/s a Gamma API.
+REDEEM_INTERVAL = max(0, int(os.getenv("PLACE_45_5M_REDEEM_INTERVAL_SECONDS", "30") or 30))
 # Segundos entre ciclos del bucle (como place_45). Máx. velocidad: 0.25.
 LOOP_INTERVAL_SECONDS = max(0.25, float(os.getenv("PLACE_45_5M_LOOP_INTERVAL_SECONDS", "0.25") or 0.25))
 # Segundos entre cada consulta al relayer por estado del redeem.
@@ -670,13 +673,16 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if info.get("redeemed"):
                 continue
             slug = f"{SLUG_PREFIX}-{ts}"
-            try:
-                mkt = await get_market_info(slug)
-            except Exception:
-                continue
-            info["closed"] = mkt["closed"]
-            if not mkt["closed"]:
-                continue
+            if info.get("closed") and info.get("up_token") and info.get("dn_token"):
+                mkt = info
+            else:
+                try:
+                    mkt = await get_market_info(slug)
+                except Exception:
+                    continue
+                info["closed"] = mkt["closed"]
+                if not mkt["closed"]:
+                    continue
             up_bal = check_token_balance(client, mkt["up_token"])
             dn_bal = check_token_balance(client, mkt["dn_token"])
             if up_bal <= 0 and dn_bal <= 0:
@@ -684,14 +690,16 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                 continue
             cost_est = (up_bal + dn_bal) * PRICE
             gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
-            log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f → on-chain", C.C, C.X, mkt["title"][:50], up_bal, dn_bal, gain_est)
+            log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f → on-chain",
+                     C.C, C.X, mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
             attempted += 1
+            cond_id_oc = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
             try:
                 from src.redeem_onchain import redeem_one_market_onchain
                 loop = asyncio.get_event_loop()
                 ok_onchain, tx_hash, gas_pol = await loop.run_in_executor(
                     None,
-                    lambda cid=mkt["conditionId"], neg=mkt.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
+                    lambda cid=cond_id_oc, neg=mkt.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
                 )
                 if ok_onchain:
                     SESSION_STATS["redemptions"] += 1
@@ -728,14 +736,16 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             continue
 
         slug = f"{SLUG_PREFIX}-{ts}"
-        try:
-            mkt = await get_market_info(slug)
-        except Exception:
-            continue
-
-        info["closed"] = mkt["closed"]
-        if not mkt["closed"]:
-            continue
+        if info.get("closed") and info.get("up_token") and info.get("dn_token"):
+            mkt = info
+        else:
+            try:
+                mkt = await get_market_info(slug)
+            except Exception:
+                continue
+            info["closed"] = mkt["closed"]
+            if not mkt["closed"]:
+                continue
 
         up_bal = check_token_balance(client, mkt["up_token"])
         dn_bal = check_token_balance(client, mkt["dn_token"])
@@ -747,9 +757,10 @@ async def try_redeem_all(client, relayer, past_markets: dict):
         cost_est = (up_bal + dn_bal) * PRICE
         gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
         log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f",
-                 C.C, C.X, mkt["title"][:50], up_bal, dn_bal, gain_est)
+                 C.C, C.X, mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
 
-        ok, err_code = await redeem_market(relayer, mkt["conditionId"], mkt.get("neg_risk", False))
+        cond_id = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
+        ok, err_code = await redeem_market(relayer, cond_id, mkt.get("neg_risk", False))
         if ok:
             SESSION_STATS["redemptions"] += 1
             SESSION_STATS["total_gain_estimate"] += gain_est
@@ -1009,6 +1020,7 @@ async def run():
     log.info("%sFound %d 5m market(s) to track (redemption).%s\n", C.B, len(past_markets), C.X)
 
     last_ws_prices = {}
+    last_redeem_ts = 0.0
 
     while True:
         now = int(time.time())
@@ -1118,14 +1130,21 @@ async def run():
 
         await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
 
+        now_f = time.time()
         if redeem_r_requested:
             redeem_r_requested = False
             log.info(" %sRedeem all (tecla r)...%s", C.Y, C.X)
             await try_redeem_all(client, relayer, past_markets)
+            last_redeem_ts = now_f
         elif _redeem_now_flag[0]:
             _redeem_now_flag[0] = False
             log.info(" %sRedeem inmediato (market_resolved via WS)...%s", C.Y, C.X)
             await try_redeem_all(client, relayer, past_markets)
+            last_redeem_ts = now_f
+        elif not REDEEM_INTERVAL or (now_f - last_redeem_ts) >= REDEEM_INTERVAL:
+            await try_redeem_all(client, relayer, past_markets)
+            last_redeem_ts = now_f
+
         for ts, info in past_markets.items():
             if info.get("bailed") or info.get("redeemed"):
                 continue
@@ -1134,8 +1153,6 @@ async def run():
             if up_ask is not None or dn_ask is not None:
                 last_ws_prices[ts] = (up_ask, dn_ask)
             log.debug(" [%d] WS prices: UP ask=%.2f | DN ask=%.2f", ts, up_ask or 0, dn_ask or 0)
-
-        await try_redeem_all(client, relayer, past_markets)
 
         loop_count += 1
         if loop_count % 20 == 0:

@@ -839,13 +839,16 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if info.get("redeemed"):
                 continue
             slug = f"btc-updown-15m-{ts}"
-            try:
-                mkt = await get_market_info(slug)
-            except Exception:
-                continue
-            info["closed"] = mkt["closed"]
-            if not mkt["closed"]:
-                continue
+            if info.get("closed") and info.get("up_token") and info.get("dn_token"):
+                mkt = info
+            else:
+                try:
+                    mkt = await get_market_info(slug)
+                except Exception:
+                    continue
+                info["closed"] = mkt["closed"]
+                if not mkt["closed"]:
+                    continue
             up_bal = check_token_balance(client, mkt["up_token"])
             dn_bal = check_token_balance(client, mkt["dn_token"])
             if up_bal <= 0 and dn_bal <= 0:
@@ -857,7 +860,7 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                 if up_bal > 0 and dn_bal > 0:
                     SESSION_STATS["pairs_both_filled"] += 1
                     log.info(" [FILL] PAR COMPLETO — UP=%.1f DN=%.1f → par llenado (%s)",
-                             up_bal, dn_bal, mkt["title"][:40])
+                             up_bal, dn_bal, mkt.get("title", slug)[:40])
                     log.debug("[FILL_BOTH] ts=%d up=%.1f dn=%.1f", ts, up_bal, dn_bal)
                 else:
                     SESSION_STATS["pairs_one_filled"] += 1
@@ -871,14 +874,15 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             cost_est = (up_bal + dn_bal) * PRICE
             gain_est = winning_shares * 1.0 - cost_est
             log.info(" [REDEEM] %s (UP=%.1f, DN=%.1f) est. gain=$%.2f → on-chain",
-                     mkt["title"][:50], up_bal, dn_bal, gain_est)
+                     mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
             attempted += 1
+            cond_id_oc = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
             try:
                 from src.redeem_onchain import redeem_one_market_onchain
                 loop = asyncio.get_event_loop()
                 ok_onchain, tx_hash, gas_pol = await loop.run_in_executor(
                     None,
-                    lambda cid=mkt["conditionId"], neg=mkt.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
+                    lambda cid=cond_id_oc, neg=mkt.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
                 )
                 if ok_onchain:
                     SESSION_STATS["redemptions"] += 1
@@ -916,14 +920,20 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             continue
 
         slug = f"btc-updown-15m-{ts}"
-        try:
-            mkt = await get_market_info(slug)
-        except Exception:
-            continue
 
-        info["closed"] = mkt["closed"]
-        if not mkt["closed"]:
-            continue  # not resolved yet
+        # Si el WS ya marcó el mercado como cerrado (market_resolved event),
+        # o una pasada anterior lo confirmó via Gamma, usamos el token cacheado
+        # sin hacer la llamada a Gamma API (ahorra N calls por pasada).
+        if info.get("closed") and info.get("up_token") and info.get("dn_token"):
+            mkt = info  # usar datos cacheados: up_token, dn_token, conditionId, neg_risk
+        else:
+            try:
+                mkt = await get_market_info(slug)
+            except Exception:
+                continue
+            info["closed"] = mkt["closed"]
+            if not mkt["closed"]:
+                continue  # not resolved yet
 
         up_bal = check_token_balance(client, mkt["up_token"])
         dn_bal = check_token_balance(client, mkt["dn_token"])
@@ -941,9 +951,10 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                   slug, up_bal, dn_bal, cost_est, gain_est)
 
         attempted += 1
-        pending_tx = info.get("pending_tx_id")  # tx enviado en ciclo anterior pero no confirmado aún
+        pending_tx = info.get("pending_tx_id")
+        cond_id = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
         ok, err_code, new_tx_id = await redeem_market(
-            relayer, mkt["conditionId"], mkt.get("neg_risk", False),
+            relayer, cond_id, mkt.get("neg_risk", False),
             pending_tx_id=pending_tx,
         )
         if ok:
