@@ -56,6 +56,15 @@ fh.setFormatter(logging.Formatter(
 ))
 log.addHandler(fh)
 
+# Propagar loggers de módulos internos al mismo file handler (RTDS, WS book feed, etc.)
+for _mod_logger_name in ("src.bot.ws_btc_price_feed", "src.bot.ws_book_feed"):
+    _ml = logging.getLogger(_mod_logger_name)
+    _ml.setLevel(logging.DEBUG)
+    _ml.handlers.clear()
+    _ml.addHandler(ch)
+    _ml.addHandler(fh)
+    _ml.propagate = False
+
 # Wallet (para resumen USDC.e al salir)
 WALLET_ADDRESS = ""
 
