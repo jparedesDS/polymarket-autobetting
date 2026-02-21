@@ -14,7 +14,7 @@
 
 ### 👤 Creador
 
-**xht** — artículos y estrategias en la **comunidad Cryptobro** · **Twitter/X:** [@cryptobro](https://x.com/cryptobro)
+**xht'** — artículos y estrategias en la **comunidad Cryptobro** · **Twitter/X:** [@cryptobro](https://x.com/xhitoCS)
 
 *Si compartes o adaptas el proyecto, agradecemos crédito al autor y a la comunidad.*
 

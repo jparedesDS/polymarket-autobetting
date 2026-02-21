@@ -1,0 +1,142 @@
+# Checklist de configuración (.env) — repo oficial
+
+Usa esta lista para comprobar que tu `.env` en **poly-autobetting-oficial** tiene todo lo necesario. No hace falta definir cada variable: las que no pongas usan el valor por defecto indicado.
+
+---
+
+## Obligatorio (todos los bots)
+
+| Variable | Descripción | Ejemplo |
+|----------|-------------|---------|
+| `POLYMARKET_PRIVATE_KEY` | Clave privada de la wallet | `0x...` |
+
+---
+
+## CLOB (recomendado)
+
+Si están vacías, algunas funciones derivan credenciales; para operar estable es mejor rellenarlas.
+
+| Variable | Descripción |
+|----------|-------------|
+| `POLYMARKET_API_KEY` | API key CLOB |
+| `POLYMARKET_API_SECRET` | API secret |
+| `POLYMARKET_PASSPHRASE` | Passphrase |
+
+---
+
+## Polygon RPC (opcional)
+
+Por defecto se usa `polygon.drpc.org`. Solo necesitas definir si quieres otra URL o si da 429.
+
+| Variable | Default |
+|----------|---------|
+| `POLYGON_RPC` | (vacío = drpc) |
+
+---
+
+## Kelly Criterion (place_45 y place_45_5m)
+
+**Recomendado:** tenerlas definidas para que el sizing sea el mismo que en la doc y en backtest.
+
+| Variable | Default | Uso |
+|----------|---------|-----|
+| `PLACE_45_KELLY_ENABLED` | `true` | Activa Kelly en bot 15m |
+| `PLACE_45_KELLY_FRACTION` | `0.15` | Fracción de bankroll por mercado (15m) |
+| `PLACE_45_5M_KELLY_ENABLED` | `true` | Activa Kelly en bot 5m |
+| `PLACE_45_5M_KELLY_FRACTION` | `0.10` | Fracción de bankroll por mercado (5m) |
+
+Puedes calibrar con:  
+`python scripts/tools/backtest_kelly.py --days 30 --sims 10000 --kelly 0.11`
+
+---
+
+## place_45 (15m)
+
+| Variable | Default | Notas |
+|----------|---------|--------|
+| `PLACE_45_LOOP_INTERVAL_SECONDS` | `0.25` | |
+| `PLACE_45_REDEEM_INTERVAL_SECONDS` | `60` | |
+| `PLACE_45_BAIL_PRICE` | `0.68` | Precio de bail-out |
+| `PLACE_45_P_BOTH_FILL_MODEL` | `0.82` | Fill rate modelo (para métricas) |
+| `PLACE_45_SESSION_STOP_LOSS_PCT` | `0` | 0 = desactivado |
+| `PLACE_45_MIN_WALLET_RESERVE` | `50` | Mínimo a dejar en wallet |
+| `PLACE_45_DASHBOARD` | `false` | Consola visual |
+| `PLACE_45_AUTO_APPROVE` | `false` | Auto approve allowance |
+
+---
+
+## place_45_5m
+
+| Variable | Default | Notas |
+|----------|---------|--------|
+| `PLACE_45_5M_LOOP_INTERVAL_SECONDS` | `0.25` | |
+| `PLACE_45_5M_SESSION_STOP_LOSS_PCT` | `0` | |
+| `PLACE_45_5M_MAX_MARKETS` | `4` | Mercados simultáneos |
+| `PLACE_45_5M_MAX_BUDGET_PER_MARKET` | `0` | 0 = sin cap (lo marca Kelly) |
+| `PLACE_45_5M_BAIL_PRICE` | `0.68` | Si no está, usa `PLACE_45_BAIL_PRICE` |
+| `PLACE_45_5M_P_BOTH_FILL_MODEL` | `0.78` | Fill rate modelo 5m |
+| `PLACE_45_5M_MIN_WALLET_RESERVE` | `50` | |
+| `PLACE_45_5M_REDEEM_INTERVAL_SECONDS` | `30` | |
+| `PLACE_45_5M_MAX_REDEEMS_PER_RUN` | `5` | |
+| `PLACE_45_5M_AUTO_APPROVE` | `false` | |
+
+Otras (redeem relayer, timeouts, onchain) tienen defaults razonables; solo definirlas si quieres cambiar comportamiento.
+
+---
+
+## Builder Relayer (redeem gasless)
+
+Opcional. Si no usas relayer, los redeems pueden hacerse on-chain con gas.
+
+| Variable | Descripción |
+|----------|-------------|
+| `POLYMARKET_BUILDER_API_KEY` | |
+| `POLYMARKET_BUILDER_SECRET` | |
+| `POLYMARKET_BUILDER_PASSPHRASE` | |
+| `RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS` | Default `3` |
+
+---
+
+## Telegram
+
+| Variable | Descripción |
+|----------|-------------|
+| `TELEGRAM_BOT_TOKEN` | Token de BotFather |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | IDs separados por coma (ej. `123,456`). Obtener con /start y getUpdates |
+
+Opcionales: `TELEGRAM_BOT_START_DELAY`, `TELEGRAM_BOT_UNDER_LOOP`, `TELEGRAM_BOT_UNDER_RUN_ALL` (para tests).
+
+---
+
+## Copy trader
+
+Solo si usas copy_trader:
+
+| Variable | Ejemplo / default |
+|----------|-------------------|
+| `COPY_TRADER_USER_ADDRESSES` | `0x...,0x...` |
+| `COPY_TRADER_PROXY_WALLET` | Tu EOA o proxy |
+| `COPY_TRADER_STRATEGY` | `PERCENTAGE` |
+| `COPY_TRADER_COPY_SIZE` | `6` |
+| `COPY_TRADER_MAX_ORDER_SIZE_USD` | `5` |
+| `COPY_TRADER_FETCH_INTERVAL` | `0.5` |
+| `COPY_TRADER_REDEEM_INTERVAL_SECONDS` | `900` |
+| `COPY_TRADER_MAX_REDEEMS_PER_RUN` | `5` |
+
+---
+
+## Resumen rápido “mismo que oficial”
+
+Para que la configuración sea la misma que la del repo oficial (Kelly y demás):
+
+1. **Obligatorio:** `POLYMARKET_PRIVATE_KEY`, y CLOB (`POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_PASSPHRASE`) si vas a operar.
+2. **Kelly:**  
+   `PLACE_45_KELLY_ENABLED=true`, `PLACE_45_KELLY_FRACTION=0.15`,  
+   `PLACE_45_5M_KELLY_ENABLED=true`, `PLACE_45_5M_KELLY_FRACTION=0.10`.
+3. **Bail/fill (opcional pero recomendado):**  
+   `PLACE_45_BAIL_PRICE=0.68`, `PLACE_45_P_BOTH_FILL_MODEL=0.82`,  
+   `PLACE_45_5M_BAIL_PRICE=0.68`, `PLACE_45_5M_P_BOTH_FILL_MODEL=0.78`.
+4. **Telegram:** `TELEGRAM_BOT_TOKEN` y `TELEGRAM_ALLOWED_CHAT_IDS` si quieres alertas.
+5. **Relayer:** solo si usas redeem gasless (Builder API).
+
+Si tu `.env` tiene al menos lo del punto 1 y 2, la configuración es la misma que la oficial en lo esencial (Kelly y bots place_45/place_45_5m). El resto son opcionales o tienen valores por defecto.

@@ -879,37 +879,63 @@ def build_calibration_text() -> str:
 
 
 def _read_fill_stats_from_log() -> str:
-    """Lee las ultimas lineas del log de place_45 buscando FILL_SUMMARY y FILL STATS."""
-    log_path = LOG_DIR / "place_45.log"
-    if not log_path.exists():
-        return f"{E['warn']} No se encontro logs/place_45.log"
-    try:
-        with open(log_path, encoding="utf-8", errors="replace") as f:
-            # leer las ultimas 4000 chars del log para buscar las entradas mas recientes
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 4000))
-            tail = f.read()
-        lines = tail.splitlines()
+    """Lee Fill Stats desde log 5m (bot_5m_YYYYMMDD.log) y/o 15m (place_45.log)."""
+    today = datetime.now().strftime("%Y%m%d")
+    bot_5m_log = LOG_DIR / f"bot_5m_{today}.log"
+    place_45_log = LOG_DIR / "place_45.log"
 
-        fill_lines = [l for l in lines if "FILL STATS" in l or "FILL_SUMMARY" in l
-                      or "PAR COMPLETO" in l or "SINGLE LEG" in l or "BAIL-OUT" in l]
+    def _read_one_log(log_path: Path, is_5m: bool) -> list[str]:
+        if not log_path.exists():
+            return []
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 8000))
+                tail = f.read()
+        except Exception:
+            return []
+        lines = tail.splitlines()
+        # 5m: SESSION SUMMARY [5m], FILL_SUMMARY, Fill real, PAR COMPLETO, Redeem, etc.
+        # 15m: FILL STATS, FILL_SUMMARY, PAR COMPLETO, SINGLE LEG, BAIL-OUT
+        if is_5m:
+            fill_lines = [l for l in lines if "SESSION SUMMARY [5m]" in l or "FILL_SUMMARY" in l
+                          or "Fill real:" in l or "PAR COMPLETO" in l or "SINGLE LEG" in l or "BAIL-OUT" in l
+                          or "[REDEEM]" in l or "Rendimiento" in l or "Entrados:" in l]
+        else:
+            fill_lines = [l for l in lines if "FILL STATS" in l or "FILL_SUMMARY" in l
+                          or "PAR COMPLETO" in l or "SINGLE LEG" in l or "BAIL-OUT" in l]
+        return fill_lines[-12:] if fill_lines else []
+
+    def _format_section(label: str, log_name: str, fill_lines: list) -> str:
         if not fill_lines:
-            return (
-                f"{E['warn']} Sin entradas FILL en el log reciente.\n"
-                "El bot necesita haber cerrado al menos 1 mercado para registrar fill stats."
-            )
-        # mostrar las ultimas 10 entradas relevantes
-        recent = fill_lines[-10:]
-        result_lines = [f"{E['list']} **Fill Stats** (ultimas entradas en place_45.log)", ""]
-        for l in recent:
-            # extraer solo la parte util (quitar prefijo timestamp/logger)
+            return ""
+        result = [f"{E['list']} **{label}** ({log_name})", ""]
+        for l in fill_lines:
             parts = l.split("] ", 1)
             msg = parts[-1].strip() if len(parts) > 1 else l.strip()
-            result_lines.append(f"`{msg[:100]}`")
-        return "\n".join(result_lines)
-    except Exception as e:
-        return f"{E['warn']} Error leyendo log: {_escape_md(str(e)[:100])}"
+            # quitar códigos ANSI para Telegram
+            if "\x1b[" in msg or "\033[" in msg:
+                msg = re.sub(r"\033\[[0-9;]*m", "", msg)
+            result.append(f"`{msg[:120]}`")
+        return "\n".join(result)
+
+    sections = []
+    fill_5m = _read_one_log(bot_5m_log, is_5m=True)
+    if fill_5m:
+        sections.append(_format_section("Fill Stats 5m", bot_5m_log.name, fill_5m))
+    fill_15m = _read_one_log(place_45_log, is_5m=False)
+    if fill_15m:
+        sections.append(_format_section("Fill Stats 15m", "place_45.log", fill_15m))
+
+    if not sections:
+        return (
+            f"{E['warn']} No hay Fill Stats en los logs recientes.\n\n"
+            f"• 5m: `logs/bot_5m_{today}.log`\n"
+            "• 15m: `logs/place_45.log`\n\n"
+            "El bot 5m debe haber cerrado al menos 1 mercado para ver datos."
+        )
+    return "\n\n".join(sections)
 
 
 def _is_bot_running(pid_file: Path) -> bool:
