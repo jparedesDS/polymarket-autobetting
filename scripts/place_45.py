@@ -701,6 +701,20 @@ async def cancel_market_orders(client, token_ids: set):
         log.debug("[ERROR] cancel_market_orders: %s\n%s", e, traceback.format_exc())
 
 
+async def _do_bail(client, ws_feed, up_token: str, dn_token: str, token: str, side: str, bal: float) -> bool:
+    """Cancel + sell en PARALELO — máxima velocidad de bail-out. Retorna True si la venta se ejecutó."""
+    try:
+        ws_b = ws_feed.get_best_bid(token)
+        await asyncio.gather(
+            cancel_market_orders(client, {up_token, dn_token}),
+            sell_at_bid(client, token, bal, side, ws_bid=ws_b),
+        )
+        return True
+    except Exception as _e:
+        log.error(" %s[BAIL-OUT FALLÓ]%s venta no ejecutada: %s", C.R, C.X, _e)
+        return False
+
+
 async def check_bail_out(
     client,
     ws_feed: WSBookFeed,
@@ -810,14 +824,6 @@ async def check_bail_out(
         bail = False
         _title_short = info.get("title", "")[:35] or f"ts={ts}"
 
-        async def _do_bail(token: str, side: str, bal: float) -> None:
-            """Ejecuta cancel + sell EN PARALELO para minimizar latencia de bail-out."""
-            ws_b = ws_feed.get_best_bid(token)
-            await asyncio.gather(
-                cancel_market_orders(client, {up_token, dn_token}),
-                sell_at_bid(client, token, bal, side, ws_bid=ws_b),
-            )
-
         # ---- Bail-BTC (señal adelantada) ----
         if btc_bail_triggered:
             if btc_bail_side == "UP" and up_bal >= 0.5:
@@ -825,15 +831,17 @@ async def check_bail_out(
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [15m] BAIL-BTC UP {up_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45")
                 _dashboard.push_event(f"BAIL-BTC → SELL UP {up_bal:.0f}", kind="bail")
-                await _do_bail(up_token, "UP", up_bal)
-                bail = True
+                bail = await _do_bail(client, ws_feed, up_token, dn_token, up_token, "UP", up_bal)
+                if not bail:
+                    _alert(f"🚨 [15m] BAIL-OUT FALLIDO (UP) — venta no ejecutada para {_title_short}", "error", "place_45")
             elif btc_bail_side == "DN" and dn_bal >= 0.5:
                 info["bailed"] = True
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [15m] BAIL-BTC DN {dn_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45")
                 _dashboard.push_event(f"BAIL-BTC → SELL DN {dn_bal:.0f}", kind="bail")
-                await _do_bail(dn_token, "DN", dn_bal)
-                bail = True
+                bail = await _do_bail(client, ws_feed, up_token, dn_token, dn_token, "DN", dn_bal)
+                if not bail:
+                    _alert(f"🚨 [15m] BAIL-OUT FALLIDO (DN) — venta no ejecutada para {_title_short}", "error", "place_45")
 
         # ---- Bail-CLOB (señal libro) — sólo si BTC no lo resolvió ya ----
         if not bail and clob_bail_needed:
@@ -847,8 +855,9 @@ async def check_bail_out(
                 log.info(" [BAIL-OUT] Selling UP %.0f (DN ask=%.2f>=%.2f)", up_bal, dn_ask, BAIL_PRICE)
                 log.debug("[BAIL_OUT] reason=DN_winning ts=%d up_bal=%.0f dn_ask=%.3f", ts, up_bal, dn_ask)
                 _dashboard.push_event(f"BAIL-OUT → SELL UP {up_bal:.0f} (DN ask={dn_ask:.2f}>={BAIL_PRICE:.2f})", kind="bail")
-                await _do_bail(up_token, "UP", up_bal)
-                bail = True
+                bail = await _do_bail(client, ws_feed, up_token, dn_token, up_token, "UP", up_bal)
+                if not bail:
+                    _alert(f"🚨 [15m] BAIL-OUT FALLIDO (UP CLOB) — venta no ejecutada para {_title_short}", "error", "place_45")
             elif up_ask is not None and up_ask >= BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 info["bailed"] = True
                 SESSION_STATS["bail_outs"] += 1
@@ -859,8 +868,9 @@ async def check_bail_out(
                 log.info(" [BAIL-OUT] Selling DN %.0f (UP ask=%.2f>=%.2f)", dn_bal, up_ask, BAIL_PRICE)
                 log.debug("[BAIL_OUT] reason=UP_winning ts=%d dn_bal=%.0f up_ask=%.3f", ts, dn_bal, up_ask)
                 _dashboard.push_event(f"BAIL-OUT → SELL DN {dn_bal:.0f} (UP ask={up_ask:.2f}>={BAIL_PRICE:.2f})", kind="bail")
-                await _do_bail(dn_token, "DN", dn_bal)
-                bail = True
+                bail = await _do_bail(client, ws_feed, up_token, dn_token, dn_token, "DN", dn_bal)
+                if not bail:
+                    _alert(f"🚨 [15m] BAIL-OUT FALLIDO (DN CLOB) — venta no ejecutada para {_title_short}", "error", "place_45")
 
         if bail and SESSION_STATS["bail_outs"] >= 3 and SESSION_STATS["bail_outs"] % 3 == 0:
             _alert(f"🚨 [15m] Racha de {SESSION_STATS['bail_outs']} bail-outs en esta sesión — considera pausar y revisar", "error", "place_45")
@@ -1040,8 +1050,11 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
             gain_est = winning_shares * 1.0 - cost_est
             log.info(" [REDEEM] %s (UP=%.1f, DN=%.1f) est. gain=$%.2f → on-chain",
                      mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
-            attempted += 1
             cond_id_oc = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
+            if not cond_id_oc:
+                log.warning(" [REDEEM] condition_id vacío para %s — saltando (on-chain)", slug)
+                continue
+            attempted += 1
             try:
                 from src.redeem_onchain import redeem_one_market_onchain
                 loop = asyncio.get_event_loop()
@@ -1511,6 +1524,26 @@ async def run():
     # Iniciar feed BTC en background (no bloquea si RTDS no conecta)
     _btc_task = asyncio.create_task(btc_feed.start())
 
+    async def _cleanup_feeds() -> None:
+        """Cancelar tasks de WS al salir del bot."""
+        try:
+            if _btc_task and not _btc_task.done():
+                _btc_task.cancel()
+                try:
+                    await _btc_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        except Exception:
+            pass
+        try:
+            await ws_feed.close()
+        except Exception:
+            pass
+        try:
+            await btc_feed.stop()
+        except Exception:
+            pass
+
     # -----------------------------------------------------------------------
     # market_resolved callback: marca el mercado como cerrado y encola redeem
     # inmediato (evita esperar REDEEM_INTERVAL segundos).
@@ -1832,6 +1865,7 @@ async def run():
         _dashboard.refresh()   # actualiza el dashboard al final de cada ciclo
         await asyncio.sleep(LOOP_INTERVAL_SECONDS)
 
+    await _cleanup_feeds()
 
 
 if __name__ == "__main__":

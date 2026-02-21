@@ -28,6 +28,10 @@ PING_INTERVAL_S = 10.0
 # sin expirar, así check_bail_out nunca pierde el precio.
 IDLE_TIMEOUT_S = 15.0
 MAX_BACKOFF_S = 15.0
+# Máximo tiempo (segundos) que se confía en _best_bid/_best_ask sin actualización
+# WS. Pasado este tiempo, get_best_bid/ask devuelve None para forzar REST fallback.
+# 0 = nunca expira (comportamiento original).
+BEST_PRICE_MAX_AGE_S = 120.0
 
 
 class WSBookFeed:
@@ -44,9 +48,10 @@ class WSBookFeed:
         self._token_ids: list[str] = []
         self._books: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
         self._last_update_ts: Dict[str, float] = {}
-        # Caché directa de best_bid_ask (sin IDLE_TIMEOUT — último valor conocido)
+        # Caché directa de best_bid_ask; _best_ts guarda cuándo se recibió el último push
         self._best_ask: Dict[str, float] = {}
         self._best_bid: Dict[str, float] = {}
+        self._best_ts: Dict[str, float] = {}  # timestamp del último push por token
         # Callback opcional: se llama cuando llega market_resolved
         self.on_market_resolved: Optional[Callable[[str, str], None]] = None
         self._ws: Any = None
@@ -70,11 +75,21 @@ class WSBookFeed:
             return None
         return book
 
+    def _best_cache_valid(self, token_id: str) -> bool:
+        """True si el último push de best_bid_ask está dentro de BEST_PRICE_MAX_AGE_S."""
+        if BEST_PRICE_MAX_AGE_S <= 0:
+            return True
+        ts = self._best_ts.get(token_id, 0)
+        age = time.time() - ts
+        if age > BEST_PRICE_MAX_AGE_S:
+            logger.debug("best_bid_ask stale for %s (%.0fs > %.0fs)", token_id[:12], age, BEST_PRICE_MAX_AGE_S)
+            return False
+        return True
+
     def get_best_bid(self, token_id: str) -> Optional[float]:
-        """Best bid: primero usa caché directa de best_bid_ask, luego el libro."""
-        # Caché directa (nunca expira — último valor conocido del push)
+        """Best bid: primero usa caché directa de best_bid_ask (si no está stale), luego el libro."""
         cached = self._best_bid.get(token_id)
-        if cached is not None:
+        if cached is not None and self._best_cache_valid(token_id):
             return cached
         book = self.get_book(token_id)
         if not book or not book.get("bids"):
@@ -85,14 +100,14 @@ class WSBookFeed:
             return None
 
     def get_best_ask(self, token_id: str) -> Optional[float]:
-        """Best ask: primero usa caché directa de best_bid_ask, luego el libro.
+        """Best ask: primero usa caché directa de best_bid_ask (si no está stale), luego el libro.
 
         La caché directa es clave para check_bail_out: si el libro CLOB queda
-        stale (IDLE_TIMEOUT_S) pero llegó un best_bid_ask push reciente, el
-        precio sigue disponible y el bail no se pierde.
+        stale (IDLE_TIMEOUT_S) pero llegó un best_bid_ask push reciente,
+        el precio sigue disponible y el bail no se pierde.
         """
         cached = self._best_ask.get(token_id)
-        if cached is not None:
+        if cached is not None and self._best_cache_valid(token_id):
             return cached
         book = self.get_book(token_id)
         if not book or not book.get("asks"):
@@ -101,6 +116,20 @@ class WSBookFeed:
             return min(float(a["price"]) for a in book["asks"])
         except (KeyError, ValueError):
             return None
+
+    def cleanup_tokens(self, active_token_ids: list[str]) -> None:
+        """Elimina de los cachés internos los tokens que ya no se monitorean.
+
+        Previene memory leaks en sesiones largas con muchos mercados distintos.
+        Llamar periódicamente con la lista de tokens activos.
+        """
+        active = set(active_token_ids)
+        for store in (self._books, self._last_update_ts, self._best_ask, self._best_bid, self._best_ts):
+            stale = [k for k in list(store.keys()) if k not in active]
+            for k in stale:
+                store.pop(k, None)
+        # Mantener _token_ids en sync (solo activos)
+        self._token_ids = [t for t in self._token_ids if t in active]
 
     async def start(self, token_ids: list[str]) -> None:
         """Start the WS feed for the given token IDs."""
@@ -327,6 +356,7 @@ class WSBookFeed:
         try:
             ask_raw = msg.get("best_ask")
             bid_raw = msg.get("best_bid")
+            _now = time.time()
             if ask_raw is not None:
                 ask = float(ask_raw)
                 if ask > 0:
@@ -335,8 +365,9 @@ class WSBookFeed:
                 bid = float(bid_raw)
                 if bid > 0:
                     self._best_bid[asset_id] = bid
+            self._best_ts[asset_id] = _now  # registrar cuándo se recibió
             # También actualiza el timestamp para evitar expiración del libro
-            self._last_update_ts[asset_id] = time.time()
+            self._last_update_ts[asset_id] = _now
             logger.debug(
                 "WS best_bid_ask: %s bid=%.3f ask=%.3f",
                 asset_id[:12],

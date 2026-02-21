@@ -37,6 +37,17 @@ load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 import httpx
 from src.polygon_rpc import get_polygon_w3
 
+# Límite hard de la API de Telegram (caracteres por mensaje)
+_TG_MAX_LEN = 4096
+_TG_SAFE_LEN = 4000  # margen de seguridad
+
+def _tg_safe(text: str) -> str:
+    """Trunca el texto a _TG_SAFE_LEN para no exceder el límite de Telegram."""
+    if len(text) <= _TG_SAFE_LEN:
+        return text
+    return text[:_TG_SAFE_LEN - 30] + "\n\n_…(truncado)_"
+
+
 # --- Emojis ---
 E = {
     "wallet": "👛",
@@ -848,7 +859,7 @@ async def start(update, context):
     except Exception as e:
         log.exception("dashboard on start")
         text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
-    await update.message.reply_text(text, reply_markup=main_keyboard(), parse_mode="Markdown")
+    await update.message.reply_text(_tg_safe(text), reply_markup=main_keyboard(), parse_mode="Markdown")
 
 
 async def cmd_summary(update, context):
@@ -860,7 +871,7 @@ async def cmd_summary(update, context):
     except Exception as e:
         log.exception("dashboard /summary")
         text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
-    await update.message.reply_text(text, reply_markup=main_keyboard(), parse_mode="Markdown")
+    await update.message.reply_text(_tg_safe(text), reply_markup=main_keyboard(), parse_mode="Markdown")
 
 
 async def cmd_pos(update, context):
@@ -876,7 +887,7 @@ async def cmd_pos(update, context):
         log.exception("positions /pos")
         text = f"{E['warn']} Error: {e}"
         reply_markup = main_keyboard()
-    await update.message.reply_text(text, reply_markup=reply_markup, parse_mode=None)
+    await update.message.reply_text(_tg_safe(text), reply_markup=reply_markup, parse_mode=None)
 
 
 async def cmd_bots(update, context):
@@ -1477,14 +1488,20 @@ def main():
             async def _send_pending_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
                 from src.utils.alerts import read_pending_alerts
                 pending = read_pending_alerts(mark_sent=True)
+                # Limitar a 15 alertas por ciclo para no exceder rate-limit de Telegram
+                if len(pending) > 15:
+                    log.warning("Alert poller: %d alertas pendientes, enviando las primeras 15", len(pending))
+                    pending = pending[:15]
                 for entry in pending:
                     emoji = _LEVEL_EMOJI.get(entry.get("level", "info"), "ℹ️")
-                    text = f"{emoji} {entry.get('msg', '')}"
+                    text = _tg_safe(f"{emoji} {entry.get('msg', '')}")
                     for cid in _alert_chat_ids:
                         try:
                             await context.bot.send_message(chat_id=cid, text=text)
                         except Exception:
                             pass
+                    # delay entre mensajes para no saturar rate-limit de Telegram
+                    await asyncio.sleep(0.35)
 
             app.job_queue.run_repeating(_send_pending_alerts, interval=15, first=10,
                                         name="alert_poller")
