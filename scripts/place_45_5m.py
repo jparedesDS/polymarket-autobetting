@@ -294,8 +294,17 @@ def next_market_timestamps(now_ts: int) -> list[int]:
     return [ts - MARKET_INTERVAL, ts, ts + MARKET_INTERVAL]
 
 
-async def get_market_info(slug: str) -> dict:
-    """Fetch market info from gamma API."""
+_mkt_info_cache: dict[str, tuple[dict, float]] = {}
+_MKT_INFO_TTL = 20.0  # s — mercados 5m duran 300s, 20s de caché es seguro
+
+
+async def get_market_info(slug: str, force: bool = False) -> dict:
+    """Fetch market info from gamma API con caché TTL=20s."""
+    now_m = time.monotonic()
+    if not force and slug in _mkt_info_cache:
+        _cached, _ts = _mkt_info_cache[slug]
+        if now_m - _ts < _MKT_INFO_TTL and not _cached.get("closed"):
+            return _cached
     async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
         r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
         r.raise_for_status()
@@ -307,7 +316,7 @@ async def get_market_info(slug: str) -> dict:
             raise ValueError(f"No markets in event for slug: {slug}")
         m = markets[0]
         tokens = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
-        return {
+        result = {
             "up_token": tokens[0],
             "dn_token": tokens[1],
             "title": m.get("question", slug),
@@ -315,6 +324,8 @@ async def get_market_info(slug: str) -> dict:
             "closed": m.get("closed", False),
             "neg_risk": m.get("negRisk", False),
         }
+        _mkt_info_cache[slug] = (result, now_m)
+        return result
 
 
 def _get_private_key() -> str:
@@ -398,7 +409,7 @@ def _stat_error(entry: dict) -> None:
 
 
 def place_order(client, token_id: str, side_label: str, shares: float, price: float):
-    """Place a single limit buy order. Returns order ID or None."""
+    """Place a single limit buy order. Retry x2 en errores de red. Returns order ID or None."""
     from py_clob_client.order_builder.constants import BUY
     from py_clob_client.clob_types import OrderArgs, OrderType
 
@@ -410,25 +421,40 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
         side=BUY,
         expiration=expiration,
     )
-    try:
-        signed = client.create_order(order_args)
-        result = client.post_order(signed, OrderType.GTD)
-        oid = result.get("orderID", result.get("id", ""))
-        if oid:
-            cost = shares * price
-            SESSION_STATS["orders_placed"] += 1
-            SESSION_STATS["total_cost_estimate"] += cost
-            log.info(" %s[BUY]%s %s %.0f @ %.2f [%s] cost=$%.2f", C.G, C.X, side_label, shares, price, oid[:12], cost)
-            return oid
-        else:
+    _MAX_ATTEMPTS = 3
+    for _attempt in range(_MAX_ATTEMPTS):
+        try:
+            signed = client.create_order(order_args)
+            result = client.post_order(signed, OrderType.GTD)
+            oid = result.get("orderID", result.get("id", ""))
+            if oid:
+                cost = shares * price
+                SESSION_STATS["orders_placed"] += 1
+                SESSION_STATS["total_cost_estimate"] += cost
+                retry_s = f" (retry {_attempt})" if _attempt else ""
+                log.info(" %s[BUY]%s %s %.0f @ %.2f [%s] cost=$%.2f%s",
+                         C.G, C.X, side_label, shares, price, oid[:12], cost, retry_s)
+                return oid
+            else:
+                SESSION_STATS["orders_failed"] += 1
+                _stat_error({"type": "no_order_id", "side": side_label, "result": str(result)[:200]})
+                log.warning(" %s[BUY]%s %s — no order ID", C.G, C.X, side_label)
+                return None
+        except Exception as e:
+            err_msg = _simple_error(e)
+            _retryable = ("error de red" in err_msg or "timeout" in err_msg.lower()
+                          or "connection" in err_msg.lower() or "429" in err_msg)
+            if _retryable and _attempt < _MAX_ATTEMPTS - 1:
+                _wait = 0.15 * (2 ** _attempt)
+                log.debug(" [RETRY %d/%d] %s — %s (%.2fs)", _attempt + 2, _MAX_ATTEMPTS,
+                          side_label.strip(), err_msg[:60], _wait)
+                time.sleep(_wait)
+                continue
             SESSION_STATS["orders_failed"] += 1
-            _stat_error({"type": "no_order_id", "side": side_label, "result": str(result)[:200]})
-            log.warning(" %s[BUY]%s %s — no order ID", C.G, C.X, side_label)
-    except Exception as e:
-        SESSION_STATS["orders_failed"] += 1
-        err_msg = _simple_error(e)
-        _stat_error({"type": "place_order", "side": side_label, "error": err_msg})
-        log.error(" %s[BUY FAILED]%s %s — %s", C.G, C.X, side_label, err_msg)
+            _stat_error({"type": "place_order", "side": side_label, "error": err_msg,
+                         "attempts": _attempt + 1})
+            log.error(" %s[BUY FAILED]%s %s — %s", C.G, C.X, side_label, err_msg)
+            return None
     return None
 
 
@@ -1344,8 +1370,11 @@ async def run():
             else:
                 await ws_feed.subscribe([mkt["up_token"], mkt["dn_token"]])
 
-            up_bal = await check_token_balance(client, mkt["up_token"])
-            dn_bal = await check_token_balance(client, mkt["dn_token"])
+            # Paralelizar balance UP+DN (ahorra ~300-500ms)
+            up_bal, dn_bal = await asyncio.gather(
+                check_token_balance(client, mkt["up_token"]),
+                check_token_balance(client, mkt["dn_token"]),
+            )
             if up_bal > 0 or dn_bal > 0:
                 placed_markets.add(ts)
                 past_markets[ts] = {
@@ -1357,7 +1386,12 @@ async def run():
                 continue
 
             try:
-                live_orders = await asyncio.to_thread(client.get_orders)
+                # Paralelizar get_orders + get_collateral_balance (ahorra ~300-500ms)
+                _orders_res, (clob_bal, _) = await asyncio.gather(
+                    asyncio.to_thread(client.get_orders),
+                    get_collateral_balance_allowance(client),
+                )
+                live_orders = _orders_res if isinstance(_orders_res, list) else []
                 market_tokens = {mkt["up_token"], mkt["dn_token"]}
                 existing = [o for o in live_orders
                             if o.get("status") == "LIVE"
@@ -1375,31 +1409,29 @@ async def run():
                                  if o.get("status") == "LIVE" and o.get("asset_id")}
                 markets_with_orders = len(live_asset_ids) // 2
                 if markets_with_orders >= MAX_MARKETS_EXPOSURE:
-                    # No añadir a placed_markets: queremos intentar cuando baje la exposición
                     log.debug(" Exposure limit (%d/%d) — esperando", markets_with_orders, MAX_MARKETS_EXPOSURE)
                     continue
-                clob_bal, _ = await get_collateral_balance_allowance(client)
                 if clob_bal >= 0:
                     _update_kelly_from_balance(clob_bal)
                 _cash_needed = BUDGET_PER_MARKET + 5.0
                 if clob_bal >= 0 and clob_bal < _cash_needed:
                     log.debug(" Cash insuficiente: $%.2f < $%.2f — esperando", clob_bal, _cash_needed)
                     continue
-            except Exception:
-                pass
+            except Exception as _e:
+                log.debug(" Error en checks de órdenes/balance: %s", _e)
 
             # --- A partir de aquí sí imprimimos la cabecera del mercado ---
             log.info("%s%s%s", C.B, "=" * 55, C.X)
             log.info("%s MARKET [5m]: %s%s", C.B, mkt.get("title", slug)[:50], C.X)
             log.info("%s Slug: %s | Starts in: %ds%s", C.B, slug, max(0, secs_until), C.X)
 
-            # --- Depth check (Becker 2025): liquidez asimétrica → riesgo ejecución no-atómica ---
+            # --- Depth check: liquidez asimétrica → riesgo ejecución no-atómica ---
             up_depth = _ask_depth_at(ws_feed, mkt["up_token"], PRICE)
             dn_depth = _ask_depth_at(ws_feed, mkt["dn_token"], PRICE)
             if up_depth >= 0 and dn_depth >= 0:
                 log.info(" Book depth @≤%.2f: UP=%.1f DN=%.1f shares (need %d)",
                          PRICE, up_depth, dn_depth, SHARES_UP)
-                ONE_SIDED_THRESHOLD = max(SHARES_UP, SHARES_DOWN) * 0.5
+                ONE_SIDED_THRESHOLD = max(SHARES_UP, SHARES_DOWN) * 0.3  # era 0.5 — más permisivo
                 if (up_depth >= ONE_SIDED_THRESHOLD and dn_depth < 1.0) or \
                    (dn_depth >= ONE_SIDED_THRESHOLD and up_depth < 1.0):
                     log.warning(" %sDepth asimétrica — un lado llenaría inmediatamente, "
