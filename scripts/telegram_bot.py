@@ -502,9 +502,12 @@ async def build_dashboard_text_async() -> str:
     clob_str  = f"${clob_bal:,.2f}"          if clob_bal >= 0 else "—"
     pol_str   = f"{pol:.4f} POL"             if pol  >= 0 else "—"
     pos_val_s = f"${total_value:,.2f}"
-    # Total real = wallet USDC + CLOB + posiciones
-    _full_total = (usdc if usdc >= 0 else 0) + (clob_bal if clob_bal >= 0 else 0) + total_value
-    total_s   = f"${_full_total:,.2f}" if (usdc >= 0 or clob_bal >= 0) else pos_val_s
+    # Total = wallet USDC + valor posiciones. CLOB se muestra aparte (es el cash en Polymarket;
+    # sumar CLOB + posiciones sería correcto si la API posiciones solo devuelve tokens, pero
+    # si en algún caso incluyera equity total, se duplicaría; por eso Total = usdc + posiciones
+    # y CLOB es informativo).
+    _full_total = (usdc if usdc >= 0 else 0) + total_value
+    total_s   = f"${_full_total:,.2f}" if usdc >= 0 else pos_val_s
 
     DIV = "━━━━━━━━━━━━━━━━━━━━━━━"
     sep = "─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─"
@@ -518,19 +521,20 @@ async def build_dashboard_text_async() -> str:
     ]
 
     # ── BALANCE ───────────────────────────────────────────────────────────────
-    clob_line = f"  📈 CLOB \\(bot\\)   {_escape_md(clob_str)}" if clob_bal >= 0 else ""
+    # Sin escapes \ ( ) . : Telegram usa parse_mode=Markdown legacy, no MarkdownV2
+    clob_line = f"  CLOB (bot)    {_escape_md(clob_str)}" if clob_bal >= 0 else ""
     _balance_lines = [
         DIV,
         f"{E['money']} **Balance**",
-        f"  USDC\\.e        {_escape_md(usdc_str)}",
+        f"  USDC.e        {_escape_md(usdc_str)}",
     ]
     if clob_line:
         _balance_lines.append(clob_line)
     _balance_lines += [
-        f"  Posiciones     {_escape_md(pos_val_s)}  _({len(positions)} pos)_",
-        f"  {E['gas']} POL \\(gas\\)  {_escape_md(pol_str)}",
+        f"  Posiciones    {_escape_md(pos_val_s)}  _({len(positions)} pos)_",
+        f"  {E['gas']} POL (gas)   {_escape_md(pol_str)}",
         f"  {sep}",
-        f"  🏦 **Total      {_escape_md(total_s)}**",
+        f"  **Total**     {_escape_md(total_s)}",
         "",
     ]
     lines += _balance_lines
@@ -563,24 +567,24 @@ async def build_dashboard_text_async() -> str:
         _ses_pct = 100.0 * _ses_pnl / _start
         _arr = "▲" if _ses_pct >= 0 else "▼"
         _sgn = "+" if _ses_pnl >= 0 else ""
-        _gain_s = f"  \\(\\+${_gain:.2f} redeems\\)" if _gain > 0 else ""
+        _gain_s = f"  (+${_gain:.2f} redeems)" if _gain > 0 else ""
         roi_lines.append(
-            f"  {_arr} Esta sesión      "
-            f"*{_sgn}${_ses_pnl:.2f}*  _\\({_sgn}{_ses_pct:.1f}%\\)_{_gain_s}"
-            f"\n    _inicio: ${_start:.2f} · CLOB: ${_cur:.2f}_"
+            f"  {_arr} Esta sesión   "
+            f"*{_sgn}${_ses_pnl:.2f}* ({_sgn}{_ses_pct:.1f}%){_gain_s}"
+            f"\n    inicio ${_start:.2f} · CLOB ${_cur:.2f}"
         )
 
     if roi_24h_pct is not None:
         arr  = "▲" if roi_24h_pct >= 0 else "▼"
         sign = "+" if roi_24h_pct >= 0 else ""
-        roi_lines.append(f"  {arr} Hoy \\(24h\\)         *{sign}{roi_24h_pct:.2f}%*")
+        roi_lines.append(f"  {arr} Hoy (24h)   *{sign}{roi_24h_pct:.2f}%*")
     if roi_general_pct is not None and roi_general_pnl is not None:
         arr   = "▲" if roi_general_pct >= 0 else "▼"
         sign  = "+" if roi_general_pct >= 0 else ""
         pnl_s = f"{sign}${roi_general_pnl:.2f}"
         roi_lines.append(
             f"  {arr} Desde {_escape_md(ROI_GENERAL_DATE_LABEL)}   "
-            f"*{_escape_md(pnl_s)}*  _\\({sign}{roi_general_pct:.1f}%\\)_"
+            f"*{_escape_md(pnl_s)}* ({sign}{roi_general_pct:.1f}%)"
         )
     if roi_lines:
         lines += [DIV, f"{E['market']} **Rendimiento**"] + roi_lines + [""]
@@ -1611,11 +1615,13 @@ def main():
 
             def _format_alert(entry: dict) -> str:
                 level = entry.get("level", "info")
+                source = entry.get("source", "bot")
                 msg = entry.get("msg", "")
+                tag = "[5m]" if source == "place_45_5m" else ("[15m]" if source == "place_45" else "")
                 if level == "error":
-                    return _tg_safe(f"🚨 ERROR [5m]\n\n{msg}")
+                    return _tg_safe(f"🚨 ERROR {tag}\n\n{msg}".strip())
                 if level == "critical":
-                    return _tg_safe(f"🚨🚨 CRÍTICO [5m]\n\n{msg}")
+                    return _tg_safe(f"🚨🚨 CRÍTICO {tag}\n\n{msg}".strip())
                 if level == "gain":
                     return _tg_safe(f"💰 {msg}")
                 emoji = _LEVEL_EMOJI.get(level, "ℹ️")

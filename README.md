@@ -40,7 +40,7 @@ El bot opera en dos tipos de mercado de Polymarket:
 1. DESCUBRIR   Gamma API detecta el mercado 2-3 min antes del inicio
 2. ENTRAR      2 órdenes limit BUY @ 0.45 (UP y DN) — somos MAKER
 3. ESPERAR     Órdenes en el libro; se llenan cuando el precio toca 0.45
-4. BAIL-OUT    Si un lado sube >72c y el otro no llenó → vender (3 señales)
+4. BAIL-OUT    Si un lado sube >68c (5m) / >72c (15m) y el otro no llenó → vender (3 señales)
 5. REDEEM      Mercado cerrado → relayer gasless devuelve USDC (≈+11% ROI)
 ```
 
@@ -51,9 +51,11 @@ El bot opera en dos tipos de mercado de Polymarket:
 | Ambas legs llenan → redeem | ~82–90% según volumen | **+11.1%** |
 | Solo una llena → UP gana | ~5–9% | **+122%** |
 | Solo una llena → DN gana | ~5–9% | **+122%** |
-| Bail-out single-leg | cuando precio adverso >72c | **~-38%** (sin bail: -100%) |
+| Bail-out single-leg | cuando precio adverso >68c (5m) / >72c (15m) | **~-32% (5m)** / ~-38% (15m) (sin bail: -100%) |
 
 > La clave de la estrategia: el mercado debe tocar 0.45 en ambas direcciones durante el intervalo. Los mercados BTC 15m/5m tienen suficiente volatilidad para que esto ocurra en el ~82–90% de los casos en volumen alto.
+
+**¿Cómo se generan las apuestas UP y DN?** El bot **siempre apuesta a los dos lados** (UP y DOWN) a 0.45, con 50% del presupuesto por lado; el tamaño lo da Kelly. Detalle: [docs/COMO_FUNCIONAN_APUESTAS_UP_DN_5M.md](docs/COMO_FUNCIONAN_APUESTAS_UP_DN_5M.md).
 
 ---
 
@@ -136,7 +138,7 @@ Ventaja: se dispara **antes** de que el libro CLOB reprecie los tokens. El preci
 Fuente: `best_bid_ask` push del CLOB WebSocket
 
 ```
-Si ask del lado ganador > BAIL_PRICE (0.72)
+Si ask del lado ganador ≥ BAIL_PRICE (5m: 0.68, 15m: 0.72)
   y el otro lado tiene balance = 0
 → [BAIL-OUT] Sell al mejor bid
 ```
@@ -154,9 +156,13 @@ Antes: el bot esperaba el intervalo de redeem (60 s). Ahora: redeem en el próxi
 
 ### Configuración bail-out en `.env`
 
+5m (`place_45_5m.py`) usa por defecto **BAIL_PRICE=0.68** (calibrado con Monte Carlo + dataset 5m). 15m usa 0.72. Ver [Calibración 5m](docs/CALIBRACION_5M.md).
+
 ```env
-PLACE_45_BAIL_PRICE=0.72          # umbral libro CLOB (señal 2)
-PLACE_45_BAIL_BTC_PCT=0.5         # umbral % movimiento BTC (señal 1)
+PLACE_45_5M_BAIL_PRICE=0.68       # 5m: umbral libro CLOB (señal 2)
+PLACE_45_BAIL_PRICE=0.72         # 15m: umbral libro CLOB
+PLACE_45_5M_BAIL_BTC_PCT=0.35     # 5m: umbral % movimiento BTC (señal 1)
+PLACE_45_BAIL_BTC_PCT=0.5        # 15m
 PLACE_45_MIN_BAIL_BID=0.04        # advertencia de bail tardío (bid < 4c)
 ```
 
@@ -251,9 +257,17 @@ python scripts/redeem_manual_onchain.py --all
 Ver [docs/REDEEM_RELAYER.md](docs/REDEEM_RELAYER.md)
 
 ### Backtesting Kelly
+Ver [Calibración 5m](docs/CALIBRACION_5M.md), [Backtest 5m (profit y Kelly)](docs/BACKTEST_5M.md) y [Drawdown y cambios Polymarket](docs/DRAWDOWN_Y_CAMBIOS_POLYMARKET.md).
+
 ```powershell
-# Calibración mensual (30 días, 10K simulaciones)
+# Calibración mensual (30 días, 10K simulaciones) — 15m
 python scripts/backtest_kelly.py --days 30 --sims 10000 --kelly 0.13 --bail-price 0.72
+
+# Backtest 5m (fill proxy 74%, profit y Kelly) — ver docs/BACKTEST_5M.md
+python scripts/backtest_kelly.py --interval 5m --days 60 --fill-both 0.74 --bail-price 0.68 --sims 10000
+
+# Dataset 5m para recalibrar BAIL_BTC_PCT / BAIL_PRICE
+python scripts/download_dataset.py --days 60 --interval 5m
 
 # Tras cambio en Polymarket
 python scripts/backtest_kelly.py --days 14
@@ -316,8 +330,8 @@ Muestra los valores actuales de Kelly, bail-price y fill rate del modelo. Botone
 Orientado a **un solo bot 5m** en ejecución:
 
 - **Cachés TTL:** `get_orders` 3 s (evita decenas de llamadas por ciclo), `check_token_balance` 6 s. Balance CLOB 8 s.
-- **Pre-suscripción WS:** mercados que abren en &gt;2 min solo suscriben tokens al WebSocket y no hacen checks de API hasta que se acercan (menos carga y depth listo al abrir).
-- **Limpieza WebSocket:** cada ~20 s se llama `cleanup_tokens()` con los tokens de mercados activos para evitar acumulación de memoria (antes: &gt;700 tokens tras 12 h).
+- **Pre-suscripción WS:** mercados que abren en >2 min solo suscriben tokens al WebSocket y no hacen checks de API hasta que se acercan (menos carga y depth listo al abrir).
+- **Limpieza WebSocket:** cada ~20 s se llama `cleanup_tokens()` con los tokens de mercados activos para evitar acumulación de memoria (antes: >700 tokens tras 12 h).
 - **Gamma API:** un reintento automático en timeout o 5xx antes de dar el mercado por no disponible.
 - **Kelly desde CLOB:** al arranque y tras cada pasada de redeem exitosa se recalcula el presupuesto por mercado desde el balance CLOB (no MetaMask). Cap opcional por mercado: `PLACE_45_5M_MAX_BUDGET_PER_MARKET` (0 = sin cap).
 - **Redeem on-chain:** nonce se obtiene y firma de nuevo en cada intento de RPC para evitar "nonce too low". Tras N fallos del relayer (p. ej. 429), paso a on-chain con cooldown configurable (p. ej. 12 h).
@@ -375,6 +389,8 @@ poly-autobetting/
 │   └── colores.py             # Paleta de colores ANSI
 ├── docs/
 │   ├── KELLY_CALIBRACION.md   # Kelly Criterion, Monte Carlo, fees, calibración
+│   ├── CALIBRACION_5M.md           # 0.68, pérdidas en bails, dataset, Polymarket
+│   ├── DRAWDOWN_Y_CAMBIOS_POLYMARKET.md  # Por qué drawdowns; taker fees 5m feb 2026
 │   ├── APIS_Y_FEEDS.md        # Polymarket CLOB, RTDS, Gamma API — referencia completa
 │   ├── REDEEM_RELAYER.md      # Relayer gasless: endpoints, errores, fallback
 │   ├── EVITAR_429_RELAYER.md  # Rate limits del relayer y buenas prácticas

@@ -250,6 +250,10 @@ def btc_window_stats(
 
 # ── CLOB prices — precio ask del token ───────────────────────────────────────
 
+CLOB_HTTP_TIMEOUT = 15.0
+CLOB_RETRY_SLEEP = [3, 8, 20]  # segundos entre reintentos
+
+
 def fetch_clob_prices(
     token_id : str,
     ts_start : int,
@@ -258,27 +262,38 @@ def fetch_clob_prices(
 ) -> list[dict]:
     """
     Descarga el historial de precios de un token CLOB.
-    Endpoint: GET /prices-history?market=<token_id>&startTs=...&endTs=...&fidelity=60
+    Reintentos en 429/5xx para no petar la descarga entera.
     """
     if not token_id:
         return []
-    try:
-        r = client.get(
-            f"{CLOB_URL}/prices-history",
-            params={
-                "market"  : token_id,
-                "startTs" : ts_start,
-                "endTs"   : ts_end,
-                "fidelity": CLOB_FIDELITY,
-            },
-            timeout=HTTP_TIMEOUT,
-        )
-        r.raise_for_status()
-        data = r.json()
-        history = data.get("history", [])
-        return [{"ts": int(p["t"]), "price": float(p["p"])} for p in history if "t" in p and "p" in p]
-    except Exception:
-        return []
+    for attempt in range(len(CLOB_RETRY_SLEEP) + 1):
+        try:
+            r = client.get(
+                f"{CLOB_URL}/prices-history",
+                params={
+                    "market"  : token_id,
+                    "startTs" : ts_start,
+                    "endTs"   : ts_end,
+                    "fidelity": CLOB_FIDELITY,
+                },
+                timeout=CLOB_HTTP_TIMEOUT,
+            )
+            if r.status_code == 429 or r.status_code >= 500:
+                if attempt < len(CLOB_RETRY_SLEEP):
+                    time.sleep(CLOB_RETRY_SLEEP[attempt])
+                    continue
+            r.raise_for_status()
+            data = r.json()
+            history = data.get("history", [])
+            return [{"ts": int(p["t"]), "price": float(p["p"])} for p in history if "t" in p and "p" in p]
+        except (httpx.HTTPError, httpx.TimeoutException) as e:
+            if attempt < len(CLOB_RETRY_SLEEP):
+                time.sleep(CLOB_RETRY_SLEEP[attempt])
+                continue
+            return []
+        except Exception:
+            return []
+    return []
 
 
 def clob_window_stats(
@@ -337,11 +352,22 @@ def clob_window_stats(
 
 # ── Builder principal ─────────────────────────────────────────────────────────
 
+def _write_partial_csv(dataset: list[dict], path: str) -> None:
+    """Guarda el dataset actual sin imprimir (para guardado cada N filas en CLOB)."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for row in dataset:
+            writer.writerow({k: row.get(k, "") for k in COLUMNS})
+
+
 def build_dataset(
     days       : int,
     interval_s : int,
     skip_clob  : bool,
     quiet      : bool,
+    partial_save_path : str | None = None,
+    partial_save_every: int = 300,
 ) -> list[dict]:
     tag = "15m" if interval_s == 900 else "5m"
     ts_list = _ts_list(days, interval_s)
@@ -398,24 +424,34 @@ def build_dataset(
 
         if not skip_clob:
             if not quiet:
-                print(f"\n{C}[3/3] CLOB API — precios ask/bid por token...{X}")
+                print(f"\n{C}[3/3] CLOB API — precios ask/bid por token (timeout {CLOB_HTTP_TIMEOUT}s, reintentos en 429/5xx)...{X}")
             for i, row in enumerate(dataset):
                 if not quiet and i % bar_step == 0:
                     pct = i / n * 100
                     bar = "#" * int(pct / 2.5) + "." * (40 - int(pct / 2.5))
                     print(f"\r  CLOB   [{bar}] {pct:4.0f}%", end="", flush=True)
-
-                clob = clob_window_stats(
-                    row.get("up_token", ""),
-                    row.get("dn_token", ""),
-                    row["ts_start"],
-                    row["ts_end"],
-                    clob_client,
-                )
-                row.update(clob)
-
+                try:
+                    clob = clob_window_stats(
+                        row.get("up_token", ""),
+                        row.get("dn_token", ""),
+                        row["ts_start"],
+                        row["ts_end"],
+                        clob_client,
+                    )
+                    row.update(clob)
+                except Exception as e:
+                    if not quiet and i < 5:
+                        print(f"\n  {Y}CLOB row {i} error: {str(e)[:80]}{X}")
+                    row.setdefault("clob_ask_max_up", None)
+                    row.setdefault("clob_ask_max_dn", None)
+                if (i + 1) % 50 == 0 and i > 0:
+                    time.sleep(0.3)
+                if partial_save_path and (i + 1) % partial_save_every == 0:
+                    _write_partial_csv(dataset, partial_save_path)
             if not quiet:
                 print(f"\r  CLOB   [{'#'*40}] 100%   ")
+            if partial_save_path:
+                _write_partial_csv(dataset, partial_save_path)
         else:
             if not quiet:
                 print(f"\n{DIM}  [3/3] CLOB omitido (--skip-clob){X}")
@@ -586,20 +622,27 @@ def main() -> None:
         intervals.append(("5m", 300))
 
     for tag, interval_s in intervals:
+        out_path = args.out
+        if not out_path:
+            out_path = os.path.join(DATA_DIR, f"dataset_{tag}_{args.days}d.csv")
+        partial_path = None if args.skip_clob else (out_path + ".partial")
         dataset = build_dataset(
-            days       = args.days,
-            interval_s = interval_s,
-            skip_clob  = args.skip_clob,
-            quiet      = args.quiet,
+            days                = args.days,
+            interval_s          = interval_s,
+            skip_clob           = args.skip_clob,
+            quiet               = args.quiet,
+            partial_save_path   = partial_path,
+            partial_save_every  = 300,
         )
         if not dataset:
             continue
 
-        out_path = args.out
-        if not out_path:
-            out_path = os.path.join(DATA_DIR, f"dataset_{tag}_{args.days}d.csv")
-
         save_csv(dataset, out_path)
+        if partial_path and os.path.exists(partial_path):
+            try:
+                os.remove(partial_path)
+            except Exception:
+                pass
 
         if not args.no_analyse:
             analyse(dataset, tag)

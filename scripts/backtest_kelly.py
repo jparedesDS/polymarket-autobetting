@@ -51,6 +51,8 @@ HTTP_TIMEOUT = 8.0
 POLY_FEE_RATE       = 0.25    # fee rate para 15m/5m crypto
 POLY_FEE_EXP        = 2.0     # exponente cuadratico
 MAKER_REBATE_FRAC   = 0.20    # 20% del fee va al maker
+# Al hacer bail-out (SELL) somos taker: Polymarket cobra ~1.1% a precio ~0.30 (feb 2026)
+TAKER_FEE_AT_BAIL   = 0.011
 
 # ── Colores ANSI ──────────────────────────────────────────────────────────────
 G   = "\033[32m"   # verde
@@ -293,11 +295,11 @@ def roi_for_trade(
 
     elif outcome == "lose":
         if bail_price > entry_price:
-            # Bail-out: el lado ganador llega a bail_price (e.g. 0.72)
-            # El lado perdedor vale aproximadamente (1 - bail_price) * 0.95
-            # (descuento 5% por spread bid/ask al vender en mercado)
-            sell_price = (1.0 - bail_price) * 0.95
-            return (sell_price - effective_cost) / effective_cost
+            # Bail-out: SELL al bid -> somos taker (fee desde feb 2026)
+            # Recuperacion neta = (1-bail)*0.95 por slippage, luego *(1 - taker_fee)
+            sell_price_gross = (1.0 - bail_price) * 0.95
+            sell_price_net   = sell_price_gross * (1.0 - TAKER_FEE_AT_BAIL)
+            return (sell_price_net - effective_cost) / effective_cost
         else:
             # Sin bail-out: el mercado resuelve y la leg perdedora vale 0
             return (0.0 - effective_cost) / effective_cost
@@ -656,10 +658,12 @@ def main():
     fill_scenarios = [
         ("Pesimista  (mercado poco liq.)",  0.55, 0.35),
         ("Conserv.  (liq. media)",          0.72, 0.20),
+        ("5m proxy   (dataset ambos>=0.45)", 0.74, 0.19) if args.interval == "5m" else None,
         ("Realista   (BTC 15m activo)",      0.82, 0.13),
         ("Optimista  (muy alta liq.)",       0.90, 0.07),
         ("Ideal      (casi garantizado)",    0.95, 0.04),
     ]
+    fill_scenarios = [s for s in fill_scenarios if s is not None]
 
     print(f"  {'Escenario':<37}  {'fill-both':>9}  {'fill-one':>8}  {'Kelly safe':>10}  {'E[ROI]':>8}")
     print("  " + _sep("-", 80))
