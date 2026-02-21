@@ -66,6 +66,7 @@ LOG_DIR = Path(PROJECT_ROOT) / "logs"
 DATA_DIR = Path(PROJECT_ROOT) / "data"
 RESTART_REQUEST_FILE = DATA_DIR / "restart_request.txt"
 PAUSE_PLACE_45_FILE = DATA_DIR / "pause_place_45.txt"
+PAUSE_PLACE_45_5M_FILE = DATA_DIR / "pause_place_45_5m.txt"
 PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
 # ROI 24h baseline (resets daily at 00:00 Madrid)
 ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
@@ -76,8 +77,9 @@ ROI_GENERAL_DATE_LABEL = "20/02/2026"
 # Cooldown para "Restart Telegram bot": evita bucle por updates reenviados o clics repetidos
 TELEGRAM_RESTART_COOLDOWN_FILE = DATA_DIR / "telegram_restart_cooldown.txt"
 TELEGRAM_RESTART_COOLDOWN_SECONDS = 45
-# PID files para reiniciar place_45 / copy_trader cuando el bot corre en solitario (sin run_all)
+# PID files para bots
 PLACE_45_PID_FILE = DATA_DIR / "place_45.pid"
+PLACE_45_5M_PID_FILE = DATA_DIR / "place_45_5m.pid"
 COPY_TRADER_PID_FILE = DATA_DIR / "copy_trader.pid"
 LOG_DIR.mkdir(exist_ok=True)
 DATA_DIR.mkdir(exist_ok=True)
@@ -545,21 +547,43 @@ def positions_keyboard(positions: list):
 
 
 def get_place_45_params() -> str:
-    """Current place_45 parameters (from code/env)."""
-    # place_45 usa constantes en código; no todas están en .env
-    total = os.getenv("PLACE_45_TOTAL_BUDGET", "70")
-    reserve = os.getenv("PLACE_45_RESERVE_PCT", "0.20")
-    per_market = os.getenv("PLACE_45_BUDGET_PER_MARKET", "30")
-    price = os.getenv("PLACE_45_PRICE", "0.45")
+    """Parámetros actuales de place_45 (BTC 15m) desde .env."""
+    def e(k, d): return os.getenv(k, d)
     lines = [
-        f"{E['bot']} **place_45** {E['settings']} — Parameters",
+        f"🤖 place_45  —  BTC 15 min  ⚙️",
         "",
-        f"{E['money']} TOTAL_BUDGET: {total} $",
-        f"RESERVE_PCT: {reserve}",
-        f"BUDGET_PER_MARKET: {per_market} $",
-        f"PRICE: {price}",
+        f"💰 Kelly fraction : {e('PLACE_45_KELLY_FRACTION','0.13')}",
+        f"📈 Max mercados   : {e('PLACE_45_MAX_MARKETS_EXPOSURE','2')}",
+        f"🎯 Precio entrada : 0.45",
+        f"🛡 Bail price     : {e('PLACE_45_BAIL_PRICE','0.72')}",
+        f"📡 Bail BTC %     : {e('PLACE_45_BAIL_BTC_PCT','0.5')} %",
+        f"📊 Min bail bid   : {e('PLACE_45_MIN_BAIL_BID','0.04')}",
+        f"🔄 Redeem int.    : {e('PLACE_45_REDEEM_INTERVAL_SECONDS','60')} s",
+        f"⏱ Loop interval  : {e('PLACE_45_LOOP_INTERVAL_SECONDS','0.25')} s",
+        f"✅ Auto-approve   : {e('PLACE_45_AUTO_APPROVE','false')}",
         "",
-        f"_Default values in scripts/place_45.py_",
+        "_Variables: PLACE_45_* en .env_",
+    ]
+    return "\n".join(lines)
+
+
+def get_place_45_5m_params() -> str:
+    """Parámetros actuales de place_45_5m (BTC 5m) desde .env."""
+    def e(k, d): return os.getenv(k, d)
+    lines = [
+        f"🤖 place_45_5m  —  BTC 5 min  ⚙️",
+        "",
+        f"💰 Kelly fraction : {e('PLACE_45_5M_KELLY_FRACTION','0.07')}",
+        f"📈 Max mercados   : {e('PLACE_45_5M_MAX_MARKETS_EXPOSURE','3')}",
+        f"🎯 Precio entrada : 0.45",
+        f"🛡 Bail price     : {e('PLACE_45_5M_BAIL_PRICE','0.72')}",
+        f"📡 Bail BTC %     : {e('PLACE_45_5M_BAIL_BTC_PCT','0.5')} %",
+        f"📊 Min bail bid   : {e('PLACE_45_5M_MIN_BAIL_BID','0.04')}",
+        f"🔄 Redeem int.    : {e('PLACE_45_5M_REDEEM_INTERVAL_SECONDS','30')} s",
+        f"⏱ Loop interval  : {e('PLACE_45_5M_LOOP_INTERVAL_SECONDS','0.25')} s",
+        f"✅ Auto-approve   : {e('PLACE_45_5M_AUTO_APPROVE','false')}",
+        "",
+        "_Variables: PLACE_45_5M_* en .env_",
     ]
     return "\n".join(lines)
 
@@ -664,13 +688,67 @@ def _read_fill_stats_from_log() -> str:
         return f"{E['warn']} Error leyendo log: {_escape_md(str(e)[:100])}"
 
 
+def _is_bot_running(pid_file: Path) -> bool:
+    """Devuelve True si el proceso del bot está vivo (comprueba PID file + señal 0)."""
+    if not pid_file.exists():
+        return False
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, ProcessLookupError, OSError):
+        return False
+
+
+def _bot_status_icon(pid_file: Path, pause_file: Path) -> str:
+    if pause_file.exists():
+        return "⏸"
+    return "🟢" if _is_bot_running(pid_file) else "🔴"
+
+
 def bots_keyboard():
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    s15 = _bot_status_icon(PLACE_45_PID_FILE, PAUSE_PLACE_45_FILE)
+    s5m = _bot_status_icon(PLACE_45_5M_PID_FILE, PAUSE_PLACE_45_5M_FILE)
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{E['fire']} place_45", callback_data="bot_place45"), InlineKeyboardButton(f"{E['fire']} copy_trader", callback_data="bot_copy")],
-        [InlineKeyboardButton(f"{E['money']} Redeem", callback_data="redeem_menu")],
+        [InlineKeyboardButton(f"{s15}  BTC 15m  (place_45)", callback_data="bot_15m")],
+        [InlineKeyboardButton(f"{s5m}  BTC 5m   (place_45_5m)", callback_data="bot_5m")],
         [InlineKeyboardButton(f"{E['back']} Back", callback_data="back")],
     ])
+
+
+def bot_15m_keyboard():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    running = _is_bot_running(PLACE_45_PID_FILE)
+    paused  = PAUSE_PLACE_45_FILE.exists()
+    rows = []
+    if not running:
+        rows.append([InlineKeyboardButton("▶️ Iniciar", callback_data="start_15m")])
+    rows.append([
+        InlineKeyboardButton("🔄 Reiniciar", callback_data="restart_15m"),
+        InlineKeyboardButton("⏸ Pausar" if not paused else "▶️ Reanudar",
+                             callback_data="pause_15m" if not paused else "resume_15m"),
+    ])
+    rows.append([InlineKeyboardButton("⚙️ Parámetros", callback_data="params_15m")])
+    rows.append([InlineKeyboardButton(f"{E['back']} Bots", callback_data="bots")])
+    return InlineKeyboardMarkup(rows)
+
+
+def bot_5m_keyboard():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    running = _is_bot_running(PLACE_45_5M_PID_FILE)
+    paused  = PAUSE_PLACE_45_5M_FILE.exists()
+    rows = []
+    if not running:
+        rows.append([InlineKeyboardButton("▶️ Iniciar", callback_data="start_5m")])
+    rows.append([
+        InlineKeyboardButton("🔄 Reiniciar", callback_data="restart_5m"),
+        InlineKeyboardButton("⏸ Pausar" if not paused else "▶️ Reanudar",
+                             callback_data="pause_5m" if not paused else "resume_5m"),
+    ])
+    rows.append([InlineKeyboardButton("⚙️ Parámetros", callback_data="params_5m")])
+    rows.append([InlineKeyboardButton(f"{E['back']} Bots", callback_data="bots")])
+    return InlineKeyboardMarkup(rows)
 
 
 def redeem_submenu_keyboard():
@@ -707,37 +785,7 @@ def _restart_script_by_pid(script_name: str, pid_file: Path, script_path: str) -
         return False, str(e)
 
 
-def _is_bot_paused(bot_id: str) -> bool:
-    if bot_id == "place45":
-        return PAUSE_PLACE_45_FILE.exists()
-    if bot_id == "copy":
-        return PAUSE_COPY_TRADER_FILE.exists()
-    return False
 
-
-def place45_keyboard():
-    """place_45: Restart place_45, Pause/Resume, Restart Telegram bot."""
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-    paused = _is_bot_paused("place45")
-    pause_btn = InlineKeyboardButton(f"⏸ Resume", callback_data="resume_place45") if paused else InlineKeyboardButton(f"⏸ Pause", callback_data="pause_place45")
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{E['play']} Restart place_45", callback_data="restart_place45"), pause_btn],
-        [InlineKeyboardButton(f"{E['refresh']} Restart Telegram bot", callback_data="restart_telegram")],
-        [InlineKeyboardButton(f"{E['back']} Back", callback_data="bots")],
-    ])
-
-
-def bot_detail_keyboard(bot_id: str):
-    """bot_id = place45 | copy. place45 uses place45_keyboard; copy has Restart, Pause/Resume, Parameters."""
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-    if bot_id == "place45":
-        return place45_keyboard()
-    paused = _is_bot_paused(bot_id)
-    pause_btn = InlineKeyboardButton(f"⏸ Resume", callback_data=f"resume_{bot_id}") if paused else InlineKeyboardButton(f"⏸ Pause", callback_data=f"pause_{bot_id}")
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{E['play']} Restart", callback_data=f"restart_{bot_id}"), pause_btn],
-        [InlineKeyboardButton(f"{E['settings']} Parameters", callback_data=f"params_{bot_id}"), InlineKeyboardButton(f"{E['back']} Back", callback_data="bots")],
-    ])
 
 
 def _is_chat_allowed(update) -> bool:
@@ -937,8 +985,15 @@ async def button(update, context):
         return
 
     if data == "bots":
+        s15 = _bot_status_icon(PLACE_45_PID_FILE, PAUSE_PLACE_45_FILE)
+        s5m = _bot_status_icon(PLACE_45_5M_PID_FILE, PAUSE_PLACE_45_5M_FILE)
         await query.edit_message_text(
-            text=f"{E['bot']} **Bots**\n\n{E['fire']} Choose a bot:",
+            text=(
+                f"{E['bot']} **Bots**\n\n"
+                f"{s15} **BTC 15m** — place\\_45\n"
+                f"{s5m} **BTC 5m**  — place\\_45\\_5m\n\n"
+                "_Selecciona un bot para controlarlo individualmente._"
+            ),
             reply_markup=bots_keyboard(),
             parse_mode="Markdown",
         )
@@ -953,10 +1008,34 @@ async def button(update, context):
         await query.edit_message_text(text=text, reply_markup=main_keyboard(), parse_mode="Markdown")
         return
 
-    if data == "bot_place45":
+    if data in ("bot_15m", "bot_place45"):
+        status = _bot_status_icon(PLACE_45_PID_FILE, PAUSE_PLACE_45_FILE)
+        paused = PAUSE_PLACE_45_FILE.exists()
+        running = _is_bot_running(PLACE_45_PID_FILE)
+        estado = "⏸ Pausado" if paused else ("🟢 Activo" if running else "🔴 Detenido")
         await query.edit_message_text(
-            text=f"{E['fire']} **place_45**\n\n{E['market']} BTC 15m @ 45c. Restart place_45 · Pause/Resume · Restart Telegram bot.",
-            reply_markup=bot_detail_keyboard("place45"),
+            text=(
+                f"🤖 **place\\_45  —  BTC 15 min**\n\n"
+                f"Estado: **{estado}**\n\n"
+                "_Controla el bot individualmente._"
+            ),
+            reply_markup=bot_15m_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "bot_5m":
+        status = _bot_status_icon(PLACE_45_5M_PID_FILE, PAUSE_PLACE_45_5M_FILE)
+        paused = PAUSE_PLACE_45_5M_FILE.exists()
+        running = _is_bot_running(PLACE_45_5M_PID_FILE)
+        estado = "⏸ Pausado" if paused else ("🟢 Activo" if running else "🔴 Detenido")
+        await query.edit_message_text(
+            text=(
+                f"🤖 **place\\_45\\_5m  —  BTC 5 min**\n\n"
+                f"Estado: **{estado}**\n\n"
+                "_Controla el bot individualmente._"
+            ),
+            reply_markup=bot_5m_keyboard(),
             parse_mode="Markdown",
         )
         return
@@ -1015,122 +1094,124 @@ async def button(update, context):
 
         asyncio.create_task(_restart_telegram())
         return
-    if data == "bot_copy":
+    # ── Parámetros ──────────────────────────────────────────────────────────
+    if data == "params_15m":
+        await query.edit_message_text(text=get_place_45_params(), reply_markup=bot_15m_keyboard(), parse_mode=None)
+        return
+    if data == "params_5m":
+        await query.edit_message_text(text=get_place_45_5m_params(), reply_markup=bot_5m_keyboard(), parse_mode=None)
+        return
+
+    # ── Start ────────────────────────────────────────────────────────────────
+    async def _do_start(script_name: str, pid_file: Path, script_rel: str, kb_func):
+        await query.answer()
+        try:
+            if _is_bot_running(pid_file):
+                alert = f"{E['warn']} **{script_name}** ya está en ejecución."
+            else:
+                script_path = os.path.join(PROJECT_ROOT, "scripts", script_rel)
+                ok, msg = _restart_script_by_pid(script_name, pid_file, script_path)
+                alert = f"{E['check']} **{script_name}** iniciado." if ok else f"{E['warn']} **{script_name}:** {_escape_md(msg)}"
+        except Exception as exc:
+            alert = f"{E['warn']} **{script_name}:** Error — {_escape_md(str(exc))}"
+        await asyncio.sleep(1.5)  # dar tiempo al proceso para escribir PID
         await query.edit_message_text(
-            text=f"{E['fire']} **copy_trader**\n\n{E['market']} Copies trades. Restart & Parameters.",
-            reply_markup=bot_detail_keyboard("copy"),
-            parse_mode="Markdown",
+            text=f"{alert}\n\nEstado actualizado.", reply_markup=kb_func(), parse_mode="Markdown"
         )
+
+    if data == "start_15m":
+        await _do_start("place_45", PLACE_45_PID_FILE, "place_45.py", bot_15m_keyboard)
+        return
+    if data == "start_5m":
+        await _do_start("place_45_5m", PLACE_45_5M_PID_FILE, "place_45_5m.py", bot_5m_keyboard)
         return
 
-    if data == "params_place45":
-        text = get_place_45_params()
-        # Params tienen nombres con _ y * (COPY_TRADER_*); sin Markdown para evitar parse error
-        await query.edit_message_text(text=text, reply_markup=bot_detail_keyboard("place45"), parse_mode=None)
-        return
-    if data == "params_copy":
-        text = get_copy_trader_params()
-        await query.edit_message_text(text=text, reply_markup=bot_detail_keyboard("copy"), parse_mode=None)
-        return
+    # ── Restart ──────────────────────────────────────────────────────────────
+    async def _do_restart(script_name: str, pid_file: Path, script_rel: str, kb_func):
+        await query.answer()
+        try:
+            DATA_DIR.mkdir(exist_ok=True)
+            script_path = os.path.join(PROJECT_ROOT, "scripts", script_rel)
+            under_run_all = os.getenv("TELEGRAM_BOT_UNDER_RUN_ALL", "").strip().lower() in ("1", "true", "yes")
+            if under_run_all:
+                RESTART_REQUEST_FILE.write_text(script_name, encoding="utf-8")
+                alert = f"{E['check']} **{script_name}:** reinicio solicitado (run\\_all lo relanzará en breve)."
+            else:
+                ok, msg = _restart_script_by_pid(script_name, pid_file, script_path)
+                alert = f"{E['check']} **{script_name}** reiniciado." if ok else f"{E['warn']} **{script_name}:** {_escape_md(msg)}"
+        except Exception as exc:
+            alert = f"{E['warn']} **{script_name}:** Error — {_escape_md(str(exc))}"
+        await asyncio.sleep(1.5)
+        await query.edit_message_text(
+            text=f"{alert}\n\nEstado actualizado.", reply_markup=kb_func(), parse_mode="Markdown"
+        )
 
+    if data == "restart_15m":
+        await _do_restart("place_45", PLACE_45_PID_FILE, "place_45.py", bot_15m_keyboard)
+        return
+    if data == "restart_5m":
+        await _do_restart("place_45_5m", PLACE_45_5M_PID_FILE, "place_45_5m.py", bot_5m_keyboard)
+        return
+    # compatibilidad con callback antiguo
     if data == "restart_place45":
-        await query.answer()
-        try:
-            DATA_DIR.mkdir(exist_ok=True)
-            RESTART_REQUEST_FILE.write_text("place_45", encoding="utf-8")
-            under_run_all = os.getenv("TELEGRAM_BOT_UNDER_RUN_ALL", "").strip().lower() in ("1", "true", "yes")
-            if under_run_all:
-                alert = f"{E['check']} **place_45:** Restart requested. run_all will restart it in a few seconds."
-            else:
-                script_path = os.path.join(PROJECT_ROOT, "scripts", "place_45.py")
-                ok, msg = _restart_script_by_pid("place_45", PLACE_45_PID_FILE, script_path)
-                alert = f"{E['check']} **place_45:** {msg}" if ok else f"{E['warn']} **place_45:** {_escape_md(msg)}"
-        except Exception as e:
-            log.exception("restart_place45")
-            alert = f"{E['warn']} **place_45:** Error — {_escape_md(str(e))}"
-        try:
-            summary = await build_dashboard_text_async()
-        except Exception:
-            summary = f"{E['chart']} **Dashboard**"
-        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
-        return
-    if data == "restart_copy":
-        await query.answer()
-        try:
-            DATA_DIR.mkdir(exist_ok=True)
-            RESTART_REQUEST_FILE.write_text("copy_trader", encoding="utf-8")
-            under_run_all = os.getenv("TELEGRAM_BOT_UNDER_RUN_ALL", "").strip().lower() in ("1", "true", "yes")
-            if under_run_all:
-                alert = f"{E['check']} **copy_trader:** Restart requested. run_all will restart it in a few seconds."
-            else:
-                script_path = os.path.join(PROJECT_ROOT, "scripts", "copy_trader.py")
-                ok, msg = _restart_script_by_pid("copy_trader", COPY_TRADER_PID_FILE, script_path)
-                alert = f"{E['check']} **copy_trader:** {msg}" if ok else f"{E['warn']} **copy_trader:** {_escape_md(msg)}"
-        except Exception as e:
-            log.exception("restart_copy")
-            alert = f"{E['warn']} **copy_trader:** Error — {_escape_md(str(e))}"
-        try:
-            summary = await build_dashboard_text_async()
-        except Exception:
-            summary = f"{E['chart']} **Dashboard**"
-        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        await _do_restart("place_45", PLACE_45_PID_FILE, "place_45.py", bot_15m_keyboard)
         return
 
-    if data == "pause_place45":
+    # ── Pause / Resume ───────────────────────────────────────────────────────
+    async def _do_pause(script_name: str, pause_file: Path, kb_func):
         await query.answer()
         try:
             DATA_DIR.mkdir(exist_ok=True)
-            PAUSE_PLACE_45_FILE.write_text("1", encoding="utf-8")
-            alert = f"{E['check']} **place_45** paused."
-        except Exception as e:
-            alert = f"{E['warn']} **place_45** pause error: {_escape_md(str(e))}"
+            pause_file.write_text("1", encoding="utf-8")
+            alert = f"⏸ **{script_name}** pausado."
+        except Exception as exc:
+            alert = f"{E['warn']} **{script_name}** error al pausar: {_escape_md(str(exc))}"
+        await query.edit_message_text(text=alert, reply_markup=kb_func(), parse_mode="Markdown")
+
+    async def _do_resume(script_name: str, pause_file: Path, kb_func):
+        await query.answer()
         try:
-            summary = await build_dashboard_text_async()
-        except Exception:
-            summary = f"{E['chart']} **Dashboard**"
-        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+            if pause_file.exists():
+                pause_file.unlink()
+            alert = f"▶️ **{script_name}** reanudado."
+        except Exception as exc:
+            alert = f"{E['warn']} **{script_name}** error al reanudar: {_escape_md(str(exc))}"
+        await query.edit_message_text(text=alert, reply_markup=kb_func(), parse_mode="Markdown")
+
+    if data == "pause_15m":
+        await _do_pause("place_45", PAUSE_PLACE_45_FILE, bot_15m_keyboard)
+        return
+    if data == "resume_15m":
+        await _do_resume("place_45", PAUSE_PLACE_45_FILE, bot_15m_keyboard)
+        return
+    if data == "pause_5m":
+        await _do_pause("place_45_5m", PAUSE_PLACE_45_5M_FILE, bot_5m_keyboard)
+        return
+    if data == "resume_5m":
+        await _do_resume("place_45_5m", PAUSE_PLACE_45_5M_FILE, bot_5m_keyboard)
+        return
+    # compatibilidad con callbacks antiguos
+    if data == "pause_place45":
+        await _do_pause("place_45", PAUSE_PLACE_45_FILE, bot_15m_keyboard)
         return
     if data == "resume_place45":
-        await query.answer()
-        try:
-            if PAUSE_PLACE_45_FILE.exists():
-                PAUSE_PLACE_45_FILE.unlink()
-            alert = f"{E['check']} **place_45** resumed."
-        except Exception as e:
-            alert = f"{E['warn']} **place_45** resume error: {_escape_md(str(e))}"
-        try:
-            summary = await build_dashboard_text_async()
-        except Exception:
-            summary = f"{E['chart']} **Dashboard**"
-        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+        await _do_resume("place_45", PAUSE_PLACE_45_FILE, bot_15m_keyboard)
         return
     if data == "pause_copy":
         await query.answer()
         try:
             DATA_DIR.mkdir(exist_ok=True)
             PAUSE_COPY_TRADER_FILE.write_text("1", encoding="utf-8")
-            alert = f"{E['check']} **copy_trader** paused."
-        except Exception as e:
-            alert = f"{E['warn']} **copy_trader** pause error: {_escape_md(str(e))}"
-        try:
-            summary = await build_dashboard_text_async()
         except Exception:
-            summary = f"{E['chart']} **Dashboard**"
-        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+            pass
         return
     if data == "resume_copy":
         await query.answer()
         try:
             if PAUSE_COPY_TRADER_FILE.exists():
                 PAUSE_COPY_TRADER_FILE.unlink()
-            alert = f"{E['check']} **copy_trader** resumed."
-        except Exception as e:
-            alert = f"{E['warn']} **copy_trader** resume error: {_escape_md(str(e))}"
-        try:
-            summary = await build_dashboard_text_async()
         except Exception:
-            summary = f"{E['chart']} **Dashboard**"
-        await query.edit_message_text(text=f"{alert}\n\n{summary}", reply_markup=main_keyboard(), parse_mode="Markdown")
+            pass
         return
 
     if data == "redeem_menu":
