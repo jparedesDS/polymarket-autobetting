@@ -128,12 +128,13 @@ SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 # Recomendado: 0.05–0.08 (5–8%) con MAX_MARKETS_EXPOSURE=3 → exposición total 15–24%.
 KELLY_ENABLED  = os.getenv("PLACE_45_5M_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")
 KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_5M_KELLY_FRACTION", "0.07"))))
-BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_BAIL_PRICE", "0.72") or 0.72)))
+BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_5M_BAIL_PRICE", os.getenv("PLACE_45_BAIL_PRICE", "0.72")) or 0.72)))
 # BAIL_BTC_PCT: umbral (%) de movimiento BTC/USD vía RTDS para bail adelantado.
-# 0 = desactivado. Recomendado: 0.4–0.6. (.env: PLACE_45_BAIL_BTC_PCT)
-BAIL_BTC_PCT = float(os.getenv("PLACE_45_BAIL_BTC_PCT", "0.5") or 0.5)
+# Para 5m: default 0.35% (más ajustado que 15m=0.5%) porque los mercados son más cortos.
+# 0 = desactivado. (.env: PLACE_45_5M_BAIL_BTC_PCT)
+BAIL_BTC_PCT = float(os.getenv("PLACE_45_5M_BAIL_BTC_PCT", os.getenv("PLACE_45_BAIL_BTC_PCT", "0.35")) or 0.35)
 # MIN_BAIL_BID: si el bid es menor, se registra como bail tardío pero la venta sigue.
-MIN_BAIL_BID = max(0.0, float(os.getenv("PLACE_45_MIN_BAIL_BID", "0.04") or 0.04))
+MIN_BAIL_BID = max(0.0, float(os.getenv("PLACE_45_5M_MIN_BAIL_BID", os.getenv("PLACE_45_MIN_BAIL_BID", "0.04")) or 0.04))
 GAMMA_URL = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"
@@ -532,35 +533,53 @@ def check_ctf_allowance(wallet_address: str) -> bool:
         return True  # Si no podemos verificar, asumimos OK
 
 
-async def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | None:
-    """Place a limit SELL at the current best bid. Returns order ID or None. Async para no bloquear el event loop."""
+async def sell_at_bid(
+    client,
+    token_id: str,
+    shares: float,
+    side_label: str,
+    ws_bid: float | None = None,  # bid del WS (evita REST get_order_book, ahorra ~200ms)
+) -> str | None:
+    """Place a limit SELL al mejor bid.
+    Si ws_bid está disponible lo usa directamente (0ms). Si no, fallback a REST (~200ms).
+    """
     from py_clob_client.order_builder.constants import SELL
     from py_clob_client.clob_types import OrderArgs, OrderType
 
     try:
-        book = await asyncio.to_thread(client.get_order_book, token_id)
         if shares < 0.5:
             log.warning(" %s[SELL]%s %s — insufficient shares", C.R, C.X, side_label)
             return None
-        if not book.bids:
-            _stat_error({"type": "sell_no_bids", "side": side_label})
-            log.warning(" %s[SELL]%s %s — no bids", C.R, C.X, side_label)
-            return None
-        best_bid = float(book.bids[0].price)
-        if best_bid <= 0:
+
+        # 1. Precio bid: WS (instante) → REST (fallback)
+        best_bid: float | None = None
+        if ws_bid is not None and ws_bid > 0:
+            best_bid = ws_bid
+            log.debug("[BAIL_SELL] Using WS bid=%.4f for %s (skipped REST book lookup)", ws_bid, side_label)
+        else:
+            book = await asyncio.to_thread(client.get_order_book, token_id)
+            if not book.bids:
+                _stat_error({"type": "sell_no_bids", "side": side_label})
+                log.warning(" %s[SELL]%s %s — no bids", C.R, C.X, side_label)
+                return None
+            best_bid = float(book.bids[0].price)
+
+        if best_bid is None or best_bid <= 0:
             log.warning(" %s[SELL]%s %s — invalid bid", C.R, C.X, side_label)
             return None
-        if best_bid < MIN_BAIL_BID:
-            loss_est = (best_bid - PRICE) * shares
-            log.warning(
-                " %s[BAIL TARDÍO]%s %s bid=%.3f < MIN_BAIL_BID=%.2f — "
-                "mercado casi resuelto, recuperación mínima ($%.2f). Vendiendo igualmente.",
-                C.R, C.X, side_label, best_bid, MIN_BAIL_BID, loss_est,
-            )
-        pnl_est = (best_bid - PRICE) * shares
-        log.info(" %s[SELL]%s %s %.0f @ %.2f (best bid) est. PnL $%.2f", C.R, C.X, side_label, shares, best_bid, pnl_est)
 
-        size_int = max(1, int(round(shares)))
+        pnl_est = (best_bid - PRICE) * shares
+        if best_bid < MIN_BAIL_BID:
+            log.warning(
+                " %s[BAIL TARDÍO]%s %s bid=%.3f < %.2f — mercado casi resuelto. Vendiendo igualmente.",
+                C.R, C.X, side_label, best_bid, MIN_BAIL_BID,
+            )
+        else:
+            log.info(" %s[SELL]%s %s %.0f @ %.2f est. PnL $%.2f", C.R, C.X, side_label, shares, best_bid, pnl_est)
+        log.debug("[BAIL_SELL] side=%s shares=%.0f bid=%.4f pnl_est=$%.2f", side_label, shares, best_bid, pnl_est)
+
+        # 2. Crear y enviar orden
+        size_int   = max(1, int(round(shares)))
         order_args = OrderArgs(
             token_id=token_id,
             price=best_bid,
@@ -666,9 +685,12 @@ async def check_bail_out(
         if not btc_bail_triggered and not clob_bail_needed:
             continue
 
+        # Balances en paralelo (~200ms → 0ms extra)
         try:
-            up_bal = await check_token_balance(client, up_token)
-            dn_bal = await check_token_balance(client, dn_token)
+            up_bal, dn_bal = await asyncio.gather(
+                check_token_balance(client, up_token),
+                check_token_balance(client, dn_token),
+            )
         except Exception:
             continue
 
@@ -678,20 +700,26 @@ async def check_bail_out(
         bail = False
         _title_short = info.get("title", "")[:35] or f"ts={ts}"
 
+        async def _do_bail(token: str, side: str, bal: float) -> None:
+            """Cancel + sell en PARALELO — máxima velocidad de bail-out."""
+            ws_b = ws_feed.get_best_bid(token)
+            await asyncio.gather(
+                cancel_market_orders(client, {up_token, dn_token}),
+                sell_at_bid(client, token, bal, side, ws_bid=ws_b),
+            )
+
         if btc_bail_triggered:
             if btc_bail_side == "UP" and up_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-BTC UP {up_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling UP %.0f", C.R, C.X, up_bal)
-                await cancel_market_orders(client, {up_token, dn_token})
-                await sell_at_bid(client, up_token, up_bal, "UP")
+                await _do_bail(up_token, "UP", up_bal)
                 bail = True
             elif btc_bail_side == "DN" and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-BTC DN {dn_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling DN %.0f", C.R, C.X, dn_bal)
-                await cancel_market_orders(client, {up_token, dn_token})
-                await sell_at_bid(client, dn_token, dn_bal, "DN")
+                await _do_bail(dn_token, "DN", dn_bal)
                 bail = True
 
         if not bail and clob_bail_needed:
@@ -699,21 +727,17 @@ async def check_bail_out(
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT UP {up_bal:.0f}sh (DN ask={dn_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if dn_ask > 0.90:
-                    log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f >> %.2f — mercado casi resuelto",
-                                C.R, C.X, dn_ask, BAIL_PRICE)
+                    log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f — mercado casi resuelto", C.R, C.X, dn_ask)
                 log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask=%.2f>%.2f)", C.M, C.X, up_bal, dn_ask, BAIL_PRICE)
-                await cancel_market_orders(client, {up_token, dn_token})
-                await sell_at_bid(client, up_token, up_bal, "UP")
+                await _do_bail(up_token, "UP", up_bal)
                 bail = True
             elif up_ask is not None and up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT DN {dn_bal:.0f}sh (UP ask={up_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if up_ask > 0.90:
-                    log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f >> %.2f — mercado casi resuelto",
-                                C.R, C.X, up_ask, BAIL_PRICE)
+                    log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f — mercado casi resuelto", C.R, C.X, up_ask)
                 log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask=%.2f>%.2f)", C.M, C.X, dn_bal, up_ask, BAIL_PRICE)
-                await cancel_market_orders(client, {up_token, dn_token})
-                await sell_at_bid(client, dn_token, dn_bal, "DN")
+                await _do_bail(dn_token, "DN", dn_bal)
                 bail = True
 
         if bail:
