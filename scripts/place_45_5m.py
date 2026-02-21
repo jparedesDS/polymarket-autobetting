@@ -377,33 +377,55 @@ _MKT_INFO_TTL = 20.0  # s — mercados 5m duran 300s, 20s de caché es seguro
 
 
 async def get_market_info(slug: str, force: bool = False) -> dict:
-    """Fetch market info from gamma API con caché TTL=20s."""
+    """Fetch market info from gamma API con caché TTL=20s.
+
+    Un reintento automático en timeout o 5xx para no perder un mercado por un fallo puntual de Gamma.
+    """
     now_m = time.monotonic()
     if not force and slug in _mkt_info_cache:
         _cached, _ts = _mkt_info_cache[slug]
         if now_m - _ts < _MKT_INFO_TTL and not _cached.get("closed"):
             return _cached
-    async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
-        r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
-        r.raise_for_status()
-        data = r.json()
-        if not data:
-            raise ValueError(f"No event found for slug: {slug}")
-        markets = data[0].get("markets") or []
-        if not markets:
-            raise ValueError(f"No markets in event for slug: {slug}")
-        m = markets[0]
-        tokens = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
-        result = {
-            "up_token": tokens[0],
-            "dn_token": tokens[1],
-            "title": m.get("question", slug),
-            "conditionId": m.get("conditionId", ""),
-            "closed": m.get("closed", False),
-            "neg_risk": m.get("negRisk", False),
-        }
-        _mkt_info_cache[slug] = (result, now_m)
-        return result
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
+                r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
+                r.raise_for_status()
+                data = r.json()
+                if not data:
+                    raise ValueError(f"No event found for slug: {slug}")
+                markets = data[0].get("markets") or []
+                if not markets:
+                    raise ValueError(f"No markets in event for slug: {slug}")
+                m = markets[0]
+                tokens = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
+                result = {
+                    "up_token": tokens[0],
+                    "dn_token": tokens[1],
+                    "title": m.get("question", slug),
+                    "conditionId": m.get("conditionId", ""),
+                    "closed": m.get("closed", False),
+                    "neg_risk": m.get("negRisk", False),
+                }
+                _mkt_info_cache[slug] = (result, time.monotonic())
+                return result
+        except (httpx.TimeoutException, httpx.HTTPStatusError) as e:
+            last_err = e
+            _retryable = isinstance(e, httpx.TimeoutException) or (
+                getattr(e, "response", None) is not None and e.response.status_code >= 500
+            )
+            if attempt == 0 and _retryable:
+                log.debug(" Gamma API %s para %s — reintento en 1s", type(e).__name__, slug[:30])
+                await asyncio.sleep(1.0)
+                continue
+            raise
+        except Exception:
+            raise
+    if last_err:
+        raise last_err
+    raise ValueError(f"No event found for slug: {slug}")
 
 
 def _get_private_key() -> str:
@@ -1438,8 +1460,9 @@ async def run():
     elif KELLY_ENABLED:
         log.warning(" Kelly habilitado pero no se pudo leer balance MetaMask — usando config estática.")
 
-    log.info("%sSDK ready [5m]. Total: $%.0f | Usable: $%.1f | Per market: $%.1f | UP: %d DN: %d @ %.2f%s",
-             C.B, TOTAL_BUDGET, USABLE_BUDGET, BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, PRICE, C.X)
+    _cap_str = f" Cap $%.0f" % _MAX_BUDGET_ENV if _MAX_BUDGET_ENV > 0 else ""
+    log.info("%sSDK ready [5m].%s Usable: $%.1f | Per market: $%.1f | UP: %d DN: %d @ %.2f%s",
+             C.B, _cap_str, USABLE_BUDGET, BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, PRICE, C.X)
     if relayer:
         log.info(" %sAuto-redeem %son%s (relayer gasless)\n", C.B, C.C, C.X)
     else:
