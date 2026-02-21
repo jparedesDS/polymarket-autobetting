@@ -447,7 +447,7 @@ def _stat_error(entry: dict) -> None:
         del errs[:-100]
 
 
-def place_order(client, token_id: str, side_label: str, shares: float, price: float):
+async def place_order(client, token_id: str, side_label: str, shares: float, price: float):
     """Place a single limit buy order. Retry x2 en errores de red. Returns order ID or None."""
     from py_clob_client.order_builder.constants import BUY
     from py_clob_client.clob_types import OrderArgs, OrderType
@@ -1624,8 +1624,8 @@ async def run():
 
             # --- Colocar UP y DOWN en PARALELO (reduce riesgo ejecución no-atómica) ---
             up_id, dn_id = await asyncio.gather(
-                asyncio.to_thread(place_order, client, mkt["up_token"], "UP ", SHARES_UP, PRICE),
-                asyncio.to_thread(place_order, client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE),
+                place_order(client, mkt["up_token"], "UP ", SHARES_UP, PRICE),
+                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE),
             )
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
