@@ -702,8 +702,8 @@ async def check_bail_out(
         dn_ask = ws_feed.get_best_ask(dn_token)
 
         clob_bail_needed = (
-            (up_ask is not None and up_ask > BAIL_PRICE) or
-            (dn_ask is not None and dn_ask > BAIL_PRICE)
+            (up_ask is not None and up_ask >= BAIL_PRICE) or
+            (dn_ask is not None and dn_ask >= BAIL_PRICE)
         )
 
         if not btc_bail_triggered and not clob_bail_needed:
@@ -747,22 +747,22 @@ async def check_bail_out(
                 bail = True
 
         if not bail and clob_bail_needed:
-            if dn_ask is not None and dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
+            if dn_ask is not None and dn_ask >= BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT UP {up_bal:.0f}sh (DN ask={dn_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if dn_ask > 0.85:
                     log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f — mercado casi resuelto, bid perdedor ~$%.2f",
                                 C.R, C.X, dn_ask, max(0.0, 1.0 - dn_ask - 0.03))
-                log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask=%.2f>%.2f)", C.M, C.X, up_bal, dn_ask, BAIL_PRICE)
+                log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask=%.2f>=%.2f)", C.M, C.X, up_bal, dn_ask, BAIL_PRICE)
                 await _do_bail(up_token, "UP", up_bal)
                 bail = True
-            elif up_ask is not None and up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
+            elif up_ask is not None and up_ask >= BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT DN {dn_bal:.0f}sh (UP ask={up_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if up_ask > 0.85:
                     log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f — mercado casi resuelto, bid perdedor ~$%.2f",
                                 C.R, C.X, up_ask, max(0.0, 1.0 - up_ask - 0.03))
-                log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask=%.2f>%.2f)", C.M, C.X, dn_bal, up_ask, BAIL_PRICE)
+                log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask=%.2f>=%.2f)", C.M, C.X, dn_bal, up_ask, BAIL_PRICE)
                 await _do_bail(dn_token, "DN", dn_bal)
                 bail = True
 

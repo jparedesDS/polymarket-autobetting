@@ -766,8 +766,8 @@ async def check_bail_out(
         dn_ask = ws_feed.get_best_ask(dn_token)
 
         clob_bail_needed = (
-            (up_ask is not None and up_ask > BAIL_PRICE) or
-            (dn_ask is not None and dn_ask > BAIL_PRICE)
+            (up_ask is not None and up_ask >= BAIL_PRICE) or
+            (dn_ask is not None and dn_ask >= BAIL_PRICE)
         )
 
         if not btc_bail_triggered and not clob_bail_needed:
@@ -816,26 +816,26 @@ async def check_bail_out(
 
         # ---- Bail-CLOB (señal libro) — sólo si BTC no lo resolvió ya ----
         if not bail and clob_bail_needed:
-            if dn_ask is not None and dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
+            if dn_ask is not None and dn_ask >= BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [15m] BAIL-OUT UP {up_bal:.0f}sh (DN ask={dn_ask:.2f}) — {_title_short}", "warn", "place_45")
                 if dn_ask > 0.85:
                     log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f — mercado casi resuelto, bid perdedor ~$%.2f",
                                 C.R, C.X, dn_ask, max(0.0, 1.0 - dn_ask - 0.03))
-                log.info(" [BAIL-OUT] Selling UP %.0f (DN ask=%.2f>%.2f)", up_bal, dn_ask, BAIL_PRICE)
+                log.info(" [BAIL-OUT] Selling UP %.0f (DN ask=%.2f>=%.2f)", up_bal, dn_ask, BAIL_PRICE)
                 log.debug("[BAIL_OUT] reason=DN_winning ts=%d up_bal=%.0f dn_ask=%.3f", ts, up_bal, dn_ask)
-                _dashboard.push_event(f"BAIL-OUT → SELL UP {up_bal:.0f} (DN ask={dn_ask:.2f}>{BAIL_PRICE:.2f})", kind="bail")
+                _dashboard.push_event(f"BAIL-OUT → SELL UP {up_bal:.0f} (DN ask={dn_ask:.2f}>={BAIL_PRICE:.2f})", kind="bail")
                 await _do_bail(up_token, "UP", up_bal)
                 bail = True
-            elif up_ask is not None and up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
+            elif up_ask is not None and up_ask >= BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [15m] BAIL-OUT DN {dn_bal:.0f}sh (UP ask={up_ask:.2f}) — {_title_short}", "warn", "place_45")
                 if up_ask > 0.85:
                     log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f — mercado casi resuelto, bid perdedor ~$%.2f",
                                 C.R, C.X, up_ask, max(0.0, 1.0 - up_ask - 0.03))
-                log.info(" [BAIL-OUT] Selling DN %.0f (UP ask=%.2f>%.2f)", dn_bal, up_ask, BAIL_PRICE)
+                log.info(" [BAIL-OUT] Selling DN %.0f (UP ask=%.2f>=%.2f)", dn_bal, up_ask, BAIL_PRICE)
                 log.debug("[BAIL_OUT] reason=UP_winning ts=%d dn_bal=%.0f up_ask=%.3f", ts, dn_bal, up_ask)
-                _dashboard.push_event(f"BAIL-OUT → SELL DN {dn_bal:.0f} (UP ask={up_ask:.2f}>{BAIL_PRICE:.2f})", kind="bail")
+                _dashboard.push_event(f"BAIL-OUT → SELL DN {dn_bal:.0f} (UP ask={up_ask:.2f}>={BAIL_PRICE:.2f})", kind="bail")
                 await _do_bail(dn_token, "DN", dn_bal)
                 bail = True
 
