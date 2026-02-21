@@ -30,8 +30,11 @@ IDLE_TIMEOUT_S = 15.0
 MAX_BACKOFF_S = 15.0
 # Máximo tiempo (segundos) que se confía en _best_bid/_best_ask sin actualización
 # WS. Pasado este tiempo, get_best_bid/ask devuelve None para forzar REST fallback.
-# 0 = nunca expira (comportamiento original).
-BEST_PRICE_MAX_AGE_S = 120.0
+# 0 = nunca expira. 300s = 5 min (cubre duración completa de un mercado 5m).
+BEST_PRICE_MAX_AGE_S = 300.0
+# Si un token suscrito lleva más de este tiempo sin updates, re-enviar subscribe
+# para refrescar el snapshot del servidor.
+STALE_RESUBSCRIBE_INTERVAL_S = 180.0
 
 
 class WSBookFeed:
@@ -167,6 +170,23 @@ class WSBookFeed:
         self._connected.clear()
         self._ws = None
 
+    async def _resubscribe_stale_tokens(self) -> None:
+        """Re-envía suscripción para tokens con datos stale (sin updates recientes).
+
+        Esto fuerza al servidor a re-enviar el snapshot del libro, renovando
+        los precios best_bid_ask para los mercados activos.
+        """
+        if self._ws is None or not self._token_ids:
+            return
+        now = time.time()
+        stale = [
+            t for t in self._token_ids
+            if now - self._last_update_ts.get(t, 0) > STALE_RESUBSCRIBE_INTERVAL_S
+        ]
+        if stale:
+            logger.debug("WS re-subscribing %d stale token(s)", len(stale))
+            await self._send_subscribe(stale)
+
     async def _run_loop(self) -> None:
         """Main loop: connect, subscribe, listen, reconnect on failure."""
         try:
@@ -192,11 +212,10 @@ class WSBookFeed:
                     if self._token_ids:
                         await self._send_subscribe(self._token_ids)
 
-                    last_msg_ts = time.time()
+                    _last_resubscribe_check = time.time()
                     async for raw in ws:
                         if self._stop_event.is_set():
                             break
-                        last_msg_ts = time.time()
                         try:
                             msg = json.loads(raw) if isinstance(raw, str) else json.loads(raw.decode())
                             self._handle_message(msg)
@@ -204,6 +223,12 @@ class WSBookFeed:
                             logger.debug("WS non-JSON message: %s", raw[:100] if raw else "")
                         except Exception as e:
                             logger.warning("WS message handling error: %s", e)
+
+                        # Periódicamente re-suscribir tokens stale para refrescar snapshots
+                        _now = time.time()
+                        if _now - _last_resubscribe_check >= STALE_RESUBSCRIBE_INTERVAL_S:
+                            _last_resubscribe_check = _now
+                            asyncio.create_task(self._resubscribe_stale_tokens())
 
             except asyncio.CancelledError:
                 break
