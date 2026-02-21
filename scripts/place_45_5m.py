@@ -186,6 +186,7 @@ REDEEM_FAILURES_BEFORE_ONCHAIN = max(0, int(os.getenv("PLACE_45_5M_REDEEM_FAILUR
 _use_onchain_next_redeem_pass = False
 _onchain_until_ts = 0.0
 _relayer_consecutive_failures = 0
+_redeem_lock: "asyncio.Lock | None" = None
 # Reserva en wallet: no operar si el balance quedaría por debajo ($50 por defecto).
 MIN_WALLET_RESERVE = max(1.0, min(1000.0, float(os.getenv("PLACE_45_5M_MIN_WALLET_RESERVE", "50") or 50)))
 
@@ -475,7 +476,7 @@ def place_order(client, token_id: str, side_label: str, shares: float, price: fl
                 _wait = 0.15 * (2 ** _attempt)
                 log.debug(" [RETRY %d/%d] %s — %s (%.2fs)", _attempt + 2, _MAX_ATTEMPTS,
                           side_label.strip(), err_msg[:60], _wait)
-                time.sleep(_wait)
+                await asyncio.sleep(_wait)
                 continue
             SESSION_STATS["orders_failed"] += 1
             _stat_error({"type": "place_order", "side": side_label, "error": err_msg,
@@ -749,12 +750,14 @@ async def check_bail_out(
 
         if btc_bail_triggered:
             if btc_bail_side == "UP" and up_bal >= 0.5:
+                info["bailed"] = True  # marcar ANTES del await para evitar double-bail
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-BTC UP {up_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling UP %.0f", C.R, C.X, up_bal)
                 await _do_bail(up_token, "UP", up_bal)
                 bail = True
             elif btc_bail_side == "DN" and dn_bal >= 0.5:
+                info["bailed"] = True
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-BTC DN {dn_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling DN %.0f", C.R, C.X, dn_bal)
@@ -763,6 +766,7 @@ async def check_bail_out(
 
         if not bail and clob_bail_needed:
             if dn_ask is not None and dn_ask >= BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
+                info["bailed"] = True
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT UP {up_bal:.0f}sh (DN ask={dn_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if dn_ask > 0.85:
@@ -772,6 +776,7 @@ async def check_bail_out(
                 await _do_bail(up_token, "UP", up_bal)
                 bail = True
             elif up_ask is not None and up_ask >= BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
+                info["bailed"] = True
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT DN {dn_bal:.0f}sh (UP ask={up_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
                 if up_ask > 0.85:
@@ -781,11 +786,8 @@ async def check_bail_out(
                 await _do_bail(dn_token, "DN", dn_bal)
                 bail = True
 
-        if bail:
-            info["bailed"] = True
-            # Alerta adicional si hay racha de bails (≥3 consecutivos)
-            if SESSION_STATS["bail_outs"] >= 3 and SESSION_STATS["bail_outs"] % 3 == 0:
-                _alert(f"🚨 [5m] Racha de {SESSION_STATS['bail_outs']} bail-outs en esta sesión — considera pausar y revisar", "error", "place_45_5m")
+        if bail and SESSION_STATS["bail_outs"] >= 3 and SESSION_STATS["bail_outs"] % 3 == 0:
+            _alert(f"🚨 [5m] Racha de {SESSION_STATS['bail_outs']} bail-outs en esta sesión — considera pausar y revisar", "error", "place_45_5m")
 
 
 async def redeem_market(
@@ -900,12 +902,31 @@ async def try_redeem_all(client, relayer, past_markets: dict):
     """Redeem: relayer por defecto; si 429 o N fallos consecutivos, on-chain automático."""
     global _use_onchain_next_redeem_pass, _onchain_until_ts, _relayer_consecutive_failures
 
+    if _redeem_lock is not None and _redeem_lock.locked():
+        log.debug("[REDEEM] pasada anterior aún en curso — saltando")
+        return
+
+    _lock_ctx = _redeem_lock
+    if _lock_ctx is not None:
+        await _lock_ctx.acquire()
+    try:
+        await _try_redeem_all_inner(client, relayer, past_markets)
+    finally:
+        if _lock_ctx is not None and _lock_ctx.locked():
+            _lock_ctx.release()
+
+
+async def _try_redeem_all_inner(client, relayer, past_markets: dict):
+    """Lógica interna de redeem (llamada bajo _redeem_lock)."""
+    global _use_onchain_next_redeem_pass, _onchain_until_ts, _relayer_consecutive_failures
+
     now_ts = time.time()
     if _use_onchain_next_redeem_pass or now_ts < _onchain_until_ts:
         if _use_onchain_next_redeem_pass:
             _onchain_until_ts = now_ts + REDEEM_ONCHAIN_COOLDOWN_SECONDS
-            log.info(" %s[REDEEM]%s On-chain 1h (%.0f s) — luego relayer", C.C, C.X, REDEEM_ONCHAIN_COOLDOWN_SECONDS)
+            log.info(" %s[REDEEM]%s On-chain activado (cooldown %ds) — luego relayer", C.C, C.X, REDEEM_ONCHAIN_COOLDOWN_SECONDS)
         _use_onchain_next_redeem_pass = False
+        _relayer_consecutive_failures = 0  # reset: se dará otra oportunidad al relayer tras el cooldown
         redeemed = []
         redeemed_this_run = 0
         attempted = 0
@@ -986,6 +1007,7 @@ async def try_redeem_all(client, relayer, past_markets: dict):
 
     redeemed = []
     redeemed_this_run = 0
+    _pass_had_failure = False
     for ts, info in list(past_markets.items()):
         if MAX_REDEEMS_PER_RUN and redeemed_this_run >= MAX_REDEEMS_PER_RUN:
             log.info(" %s[REDEEM]%s límite por pasada (%d), resto en siguiente ciclo", C.Y, C.X, MAX_REDEEMS_PER_RUN)
@@ -1041,6 +1063,9 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                  C.C, C.X, mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
 
         cond_id = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
+        if not cond_id:
+            log.warning(" [REDEEM] condition_id vacío para %s — saltando", slug)
+            continue
         pending_tx = info.get("pending_tx_id")
         ok, err_code, new_tx_id = await redeem_market(
             relayer, cond_id, mkt.get("neg_risk", False),
@@ -1061,27 +1086,31 @@ async def try_redeem_all(client, relayer, past_markets: dict):
         else:
             info.pop("pending_tx_id", None)
             SESSION_STATS["redeem_failed"] += 1
-            _relayer_consecutive_failures += 1
+            _pass_had_failure = True
             if err_code == "429" and AUTO_ONCHAIN_ON_429:
                 _use_onchain_next_redeem_pass = True
                 _relayer_consecutive_failures = 0
                 log.warning(" [REDEEM] Relayer límite diario (429) — próximo ciclo redeem on-chain")
-            elif (REDEEM_FAILURES_BEFORE_ONCHAIN > 0
-                  and _relayer_consecutive_failures >= REDEEM_FAILURES_BEFORE_ONCHAIN
-                  and AUTO_ONCHAIN_ON_429):
-                _use_onchain_next_redeem_pass = True
-                _relayer_consecutive_failures = 0
-                log.warning(
-                    " [5m][REDEEM] %d fallos consecutivos relayer — cambiando a on-chain (cooldown %ds)",
-                    REDEEM_FAILURES_BEFORE_ONCHAIN, REDEEM_ONCHAIN_COOLDOWN_SECONDS,
-                )
-                _alert(f"⚠️ [5m] Relayer falló {REDEEM_FAILURES_BEFORE_ONCHAIN}x seguidas — redeem on-chain activado", "warn", "place_45_5m")
             else:
-                log.warning(" [5m][REDEEM] fallo relayer (%d/%d consecutivos)",
-                            _relayer_consecutive_failures,
-                            REDEEM_FAILURES_BEFORE_ONCHAIN if REDEEM_FAILURES_BEFORE_ONCHAIN else 0)
+                log.warning(" [5m][REDEEM] fallo relayer (err=%s)", err_code or "unknown")
         if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
             await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
+
+    # Actualizar contador de fallos consecutivos (1 incremento por pasada)
+    if _pass_had_failure and not redeemed:
+        _relayer_consecutive_failures += 1
+        if (REDEEM_FAILURES_BEFORE_ONCHAIN > 0
+                and _relayer_consecutive_failures >= REDEEM_FAILURES_BEFORE_ONCHAIN
+                and AUTO_ONCHAIN_ON_429):
+            _use_onchain_next_redeem_pass = True
+            _relayer_consecutive_failures = 0
+            log.warning(
+                " [5m][REDEEM] %d pasadas fallidas relayer — cambiando a on-chain (cooldown %ds)",
+                REDEEM_FAILURES_BEFORE_ONCHAIN, REDEEM_ONCHAIN_COOLDOWN_SECONDS,
+            )
+            _alert(f"⚠️ [5m] Relayer falló {REDEEM_FAILURES_BEFORE_ONCHAIN} pasadas seguidas — redeem on-chain activado", "warn", "place_45_5m")
+    elif redeemed:
+        _relayer_consecutive_failures = 0
 
     if redeemed:
         log.info(" %s[Redeemed %d market(s)]%s", C.C, len(redeemed), C.X)
@@ -1285,7 +1314,8 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
 
 
 async def run():
-    global WALLET_ADDRESS, redeem_r_requested, BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, MIN_WALLET_RESERVE
+    global WALLET_ADDRESS, redeem_r_requested, BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, MIN_WALLET_RESERVE, _redeem_lock
+    _redeem_lock = asyncio.Lock()
     log.info("%sLog file: %s%s", C.B, LOG_FILE, C.X)
     log.info("%sInitializing SDK (BTC 5m markets)...%s", C.B, C.X)
     client = init_clob_client()
