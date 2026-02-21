@@ -77,8 +77,11 @@ Puedes calibrar con:
 | `PLACE_45_5M_P_BOTH_FILL_MODEL` | `0.78` | Fill rate modelo 5m |
 | `PLACE_45_5M_MIN_WALLET_RESERVE` | `50` | |
 | `PLACE_45_5M_REDEEM_INTERVAL_SECONDS` | `30` | |
+| `PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL` | `2` | Segundos entre comprobaciones de estado de redeem; bajar a `1` si quieres feedback más rápido |
 | `PLACE_45_5M_MAX_REDEEMS_PER_RUN` | `5` | |
 | `PLACE_45_5M_AUTO_APPROVE` | `false` | |
+
+**TTL / caché (internos en código, no .env):** live_orders 3s, token_bal 6s, clob_bal 8s, market_info 20s (máx. 64 entradas). Para revisar una sesión: `python scripts/tools/analyze_5m_log.py [logs/bot_5m_YYYYMMDD.log]`.
 
 Otras (redeem relayer, timeouts, onchain) tienen defaults razonables; solo definirlas si quieres cambiar comportamiento.
 
@@ -103,6 +106,7 @@ Opcional. Si no usas relayer, los redeems pueden hacerse on-chain con gas.
 |----------|-------------|
 | `TELEGRAM_BOT_TOKEN` | Token de BotFather |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | IDs separados por coma (ej. `123,456`). Obtener con /start y getUpdates |
+| `TELEGRAM_SUMMARY_AFTER_ALERT_SECONDS` | `120` — Segundos tras una alerta para reenviar el dashboard y que quede como último mensaje |
 
 Opcionales: `TELEGRAM_BOT_START_DELAY`, `TELEGRAM_BOT_UNDER_LOOP`, `TELEGRAM_BOT_UNDER_RUN_ALL` (para tests).
 

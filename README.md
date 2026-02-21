@@ -12,9 +12,9 @@
 
 ---
 
-### 👤 Creador
+### 👤 Autor
 
-**xht'** — artículos y estrategias en la **comunidad Cryptobro** · **Twitter/X:** [@cryptobro](https://x.com/xhitoCS)
+**jparedesDS** — versión oficial · [GitHub](https://github.com/jparedesDS)
 
 *Si compartes o adaptas el proyecto, agradecemos crédito al autor y a la comunidad.*
 
@@ -155,6 +155,6 @@ Alertas push: configura `TELEGRAM_ALLOWED_CHAT_IDS` en `.env`. Ver [docs/TELEGRA
 
 ---
 
-**Creado por xht** · [Comunidad Cryptobro](https://x.com/cryptobro) · [Twitter/X](https://x.com/cryptobro)
+**Creado por jparedesDS** · [GitHub](https://github.com/jparedesDS)
 
 </div>

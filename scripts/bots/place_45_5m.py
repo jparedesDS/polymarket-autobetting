@@ -19,13 +19,39 @@ from pathlib import Path
 
 import httpx
 
-# Raíz del repo (script en scripts/bots/)
+# Raíz del repo y config común (.env cargado una vez en src.config)
 _PROJECT_ROOT = Path(__file__).resolve().parent
 while _PROJECT_ROOT.name != "scripts":
     _PROJECT_ROOT = _PROJECT_ROOT.parent
-PROJECT_ROOT = str(_PROJECT_ROOT.parent)
-sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, str(_PROJECT_ROOT.parent))
 
+from src.config import (
+    PROJECT_ROOT,
+    LOG_DIR,
+    DATA_DIR,
+    PLACE_45_5M_MAX_BUDGET_PER_MARKET as _MAX_BUDGET_ENV,
+    PLACE_45_5M_MAX_MARKETS as MAX_MARKETS_EXPOSURE,
+    PLACE_45_5M_KELLY_ENABLED as KELLY_ENABLED,
+    PLACE_45_5M_KELLY_FRACTION as KELLY_FRACTION,
+    PLACE_45_5M_BAIL_PRICE as BAIL_PRICE,
+    PLACE_45_5M_TAKER_FEE_AT_BAIL as TAKER_FEE_AT_BAIL,
+    PLACE_45_5M_BAIL_BTC_PCT as BAIL_BTC_PCT,
+    PLACE_45_5M_P_BOTH_FILL_MODEL as P_BOTH_FILL_MODEL,
+    PLACE_45_5M_SESSION_STOP_LOSS_PCT as SESSION_STOP_LOSS_PCT,
+    PLACE_45_5M_MIN_BAIL_BID as MIN_BAIL_BID,
+    PLACE_45_5M_MAX_REDEEMS_PER_RUN as MAX_REDEEMS_PER_RUN,
+    PLACE_45_5M_RELAYER_DELAY as RELAYER_DELAY_BETWEEN_REDEEMS,
+    PLACE_45_5M_REDEEM_INTERVAL_SECONDS as REDEEM_INTERVAL,
+    PLACE_45_5M_LOOP_INTERVAL_SECONDS as LOOP_INTERVAL_SECONDS,
+    PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL as REDEEM_STATUS_POLL_INTERVAL,
+    PLACE_45_5M_GAMMA_HTTP_TIMEOUT as GAMMA_HTTP_TIMEOUT,
+    PLACE_45_5M_AUTO_ONCHAIN_ON_429 as AUTO_ONCHAIN_ON_429,
+    PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS as REDEEM_ONCHAIN_COOLDOWN_SECONDS,
+    PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN as REDEEM_FAILURES_BEFORE_ONCHAIN,
+    PLACE_45_5M_MIN_WALLET_RESERVE as MIN_WALLET_RESERVE,
+    PLACE_45_5M_AUTO_APPROVE as _CONFIG_AUTO_APPROVE,
+    TELEGRAM_ALLOWED_CHAT_IDS,
+)
 from src.bot.colores import C
 from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
 from src.bot.ws_book_feed import WSBookFeed
@@ -33,11 +59,7 @@ from src.bot.ws_btc_price_feed import WSBtcPriceFeed
 from src.polygon_rpc import get_polygon_w3
 from src.utils.alerts import push_alert as _alert
 
-from dotenv import load_dotenv
-load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
-
 # --- Logging setup ---
-LOG_DIR = Path(PROJECT_ROOT) / "logs"
 LOG_DIR.mkdir(exist_ok=True)
 LOG_FILE = LOG_DIR / f"bot_5m_{datetime.now().strftime('%Y%m%d')}.log"
 
@@ -69,10 +91,10 @@ for _mod_logger_name in ("src.bot.ws_btc_price_feed", "src.bot.ws_book_feed"):
     _ml.addHandler(fh)
     _ml.propagate = False
 
-PAUSE_FILE = os.path.join(PROJECT_ROOT, "data", "pause_place_45_5m.txt")
-GRACEFUL_STOP_FILE = os.path.join(PROJECT_ROOT, "data", "place_45_5m_graceful_stop.txt")
-PID_FILE = os.path.join(PROJECT_ROOT, "data", "place_45_5m.pid")
-SESSION_DATA_FILE = Path(PROJECT_ROOT) / "data" / "session_5m.json"
+PAUSE_FILE = str(DATA_DIR / "pause_place_45_5m.txt")
+GRACEFUL_STOP_FILE = str(DATA_DIR / "place_45_5m_graceful_stop.txt")
+PID_FILE = str(DATA_DIR / "place_45_5m.pid")
+SESSION_DATA_FILE = DATA_DIR / "session_5m.json"
 
 # Wallet (para resumen USDC.e al salir)
 WALLET_ADDRESS = ""
@@ -123,73 +145,23 @@ def _start_redeem_r_listener():
     t.start()
 
 
-# --- Config: mercados 5 min ---
+# --- Config: mercados 5 min (constantes derivadas; el resto viene de src.config) ---
 MARKET_INTERVAL = 300  # 5 min
 SLUG_PREFIX = "btc-updown-5m"
-# Presupuesto máximo por mercado (cap de seguridad sobre Kelly).
-# Con Kelly activo: BUDGET = min(KELLY_FRACTION × balance, MAX_BUDGET_PER_MARKET).
-# Default 0 = sin cap (Kelly determina el tamaño libremente).
-# Ejemplo: 50 = nunca más de $50 por mercado aunque Kelly sugiera más.
-_MAX_BUDGET_ENV = float(os.getenv("PLACE_45_5M_MAX_BUDGET_PER_MARKET", "0") or 0)
 TOTAL_BUDGET = _MAX_BUDGET_ENV if _MAX_BUDGET_ENV > 0 else 10_000  # 10k = efectivamente sin cap
 RESERVE_PCT = 0.20
-MAX_MARKETS_EXPOSURE = max(1, int(os.getenv("PLACE_45_5M_MAX_MARKETS", "4") or 4))  # modo solo: 4 mercados simultáneos
 PCT_UP = 0.50
 PCT_DOWN = 0.50
 PRICE = 0.45
 
 USABLE_BUDGET = TOTAL_BUDGET * (1 - RESERVE_PCT)
-BUDGET_PER_MARKET = 10  # Puede ser sobreescrito por Kelly si KELLY_ENABLED=true
+BUDGET_PER_MARKET = 10  # Sobreescrito por Kelly si KELLY_ENABLED=true
 SHARES_UP = max(1, int((BUDGET_PER_MARKET * PCT_UP) / PRICE))
 SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 
-# --- Kelly Criterion ---
-# Calibrado con backtest Monte Carlo 10k paths, 1232 mercados BTC 5m (60 días):
-#
-#   Fill rate real: 86.7%  |  E[ROI]/trade: +14.2%  |  Ventaja maker: +1.7%/trade
-#
-#   Kelly P95-drawdown < 20% (tabla MC real):
-#     fill   Kelly safe   E[ROI]
-#     55%    9%           +22% (escenario pesimista → el 7% anterior era INFERIOR)
-#     82%   18%           +15% (escenario realista)    ← zona conservadora
-#     87%   22%           +14% (fill real)             ← máximo seguro con datos reales
-#
-#   7% era sub-óptimo incluso en el escenario pesimista.
-#   DEFAULT = 0.10 → paso conservador basado en datos (P95 DD ~9.4%). Puede subirse
-#   a 0.13–0.15 si el fill se mantiene >82% en 2 semanas. Límite con MC real: 0.22.
-#
-# Modo solo: todo el capital en CLOB es el bankroll. Exposición total = MAX_MARKETS × KELLY_FRACTION.
-# Con 4 mercados y 10% → 40% en riesgo, 60% reserva (backtest 5m fill 74%: Kelly seguro ~12-18%, 10% = conservador).
-KELLY_ENABLED  = os.getenv("PLACE_45_5M_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")
-KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_5M_KELLY_FRACTION", "0.10"))))
-BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_5M_BAIL_PRICE", os.getenv("PLACE_45_BAIL_PRICE", "0.68")) or 0.68)))
-# BAIL_PRICE = 0.68 (era 0.72) — razonamiento Kelly + Monte Carlo:
-# Para 5m la ventana es de solo 5 minutos, lo que amplifica el impacto de
-# cada dólar perdido en el bankroll. El criterio de Kelly logarítmico prioriza
-# preservar el bankroll: salir a 0.68 cuando el bid perdedor aún vale ~0.30-0.32
-# es claramente mejor que esperar a 0.72 donde cae a ~0.26-0.28.
-# En simulaciones Monte Carlo de movimientos BTC 5m, la reversión desde 0.68
-# es <8% de los casos — mucho más raro que desde 0.50-0.60.
-# (.env: PLACE_45_5M_BAIL_PRICE o PLACE_45_BAIL_PRICE)
-# Taker fee en bail-out: desde feb 2026 Polymarket cobra taker fee en 5m. Al vender (SELL) somos taker.
-# A precio ~0.30 la fee efectiva es ~1.1%. Reducimos la recuperación neta en el modelo E[ROI].
-TAKER_FEE_AT_BAIL = max(0.0, min(0.05, float(os.getenv("PLACE_45_5M_TAKER_FEE_AT_BAIL", "0.011") or 0.011)))
-# BAIL_BTC_PCT: umbral (%) de movimiento BTC para bail adelantado vía RTDS.
-# Calibrado con dataset histórico 60d (1225 mercados BTC 5m):
-#   0.30% → precision 97.2% (179 triggers, 5 false+)
-#   0.35% → precision 98.3% (117 triggers, 2 false+)  ← DEFAULT ÓPTIMO
-#   0.40% → precision 98.9% ( 87 triggers, 1 false+)
-# 0.35% equilibra cobertura (más rescates) y precisión máxima.
-# (.env: PLACE_45_5M_BAIL_BTC_PCT)
-BAIL_BTC_PCT = float(os.getenv("PLACE_45_5M_BAIL_BTC_PCT", os.getenv("PLACE_45_BAIL_BTC_PCT", "0.35")) or 0.35)
-# Fill rate para E[ROI] en log. Default 74% = proxy dataset 5m (ambos ask>=0.45); backtest E[ROI] +16.6% con esto.
-P_BOTH_FILL_MODEL = max(0.01, min(0.99, float(os.getenv("PLACE_45_5M_P_BOTH_FILL_MODEL", "0.78") or 0.78)))
-# Stop-loss sesión: si balance cae este % desde arranque, deja de abrir nuevas posiciones (solo redeems/bails). 0 = desactivado (no bloquea).
-SESSION_STOP_LOSS_PCT = float(os.getenv("PLACE_45_5M_SESSION_STOP_LOSS_PCT", "0") or 0)
 _session_start_bal: float = 0.0
-_session_stopped: bool = False  # True cuando se dispara SESSION_STOP_LOSS → no más entradas
-# MIN_BAIL_BID: si el bid es menor, se registra como bail tardío pero la venta sigue.
-MIN_BAIL_BID = max(0.0, float(os.getenv("PLACE_45_5M_MIN_BAIL_BID", os.getenv("PLACE_45_MIN_BAIL_BID", "0.04")) or 0.04))
+_session_stopped: bool = False
+
 GAMMA_URL = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"
@@ -197,29 +169,10 @@ DATA_API_HTTP_TIMEOUT = 5.0
 REF_EPOCH = 1771268400  # epoch anchor (alineado a 5 min)
 CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
 USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
-# Máx. redeems por pasada (1 redeem = 1 tx). Por defecto 5 para repartir carga y reducir 429. 0 = sin límite.
-MAX_REDEEMS_PER_RUN = max(0, int(os.getenv("PLACE_45_5M_MAX_REDEEMS_PER_RUN", "5") or 5))
-# Delay (s) entre cada redeem en la misma pasada (evitar 429: relayer ~25/min). Por defecto 3. 0 = desactivado.
-RELAYER_DELAY_BETWEEN_REDEEMS = max(0.0, float(os.getenv("PLACE_45_5M_RELAYER_DELAY_BETWEEN_REDEEMS", os.getenv("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", "3")) or 3))
-# Segundos entre pasadas de redeem (5m: 30s — mercados cierran cada 5min).
-# Sin este intervalo, try_redeem_all se llama cada 0.25s → docenas de calls/s a Gamma API.
-REDEEM_INTERVAL = max(0, int(os.getenv("PLACE_45_5M_REDEEM_INTERVAL_SECONDS", "30") or 30))
-# Segundos entre ciclos del bucle (como place_45). Máx. velocidad: 0.25.
-LOOP_INTERVAL_SECONDS = max(0.25, float(os.getenv("PLACE_45_5M_LOOP_INTERVAL_SECONDS", "0.25") or 0.25))
-# Segundos entre cada consulta al relayer por estado del redeem.
-REDEEM_STATUS_POLL_INTERVAL = max(1.0, min(10.0, float(os.getenv("PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL", "2") or 2)))
-# Timeout HTTP Gamma API.
-GAMMA_HTTP_TIMEOUT = max(5, min(30, int(os.getenv("PLACE_45_5M_GAMMA_HTTP_TIMEOUT", "10") or 10)))
-# Relayer: 1 fallo → on-chain (cuota 100 tx/día se agota rápido). Cooldown 12h antes de probar relayer de nuevo.
-AUTO_ONCHAIN_ON_429 = os.getenv("PLACE_45_5M_AUTO_ONCHAIN_ON_429", "true").strip().lower() in ("true", "1", "yes")
-REDEEM_ONCHAIN_COOLDOWN_SECONDS = max(0, int(os.getenv("PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS", "43200") or 43200))
-REDEEM_FAILURES_BEFORE_ONCHAIN = max(0, int(os.getenv("PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN", "1") or 1))
 _use_onchain_next_redeem_pass = False
 _onchain_until_ts = 0.0
 _relayer_consecutive_failures = 0
 _redeem_lock: "asyncio.Lock | None" = None
-# Reserva en wallet: no operar si el balance quedaría por debajo ($50 por defecto).
-MIN_WALLET_RESERVE = max(1.0, min(1000.0, float(os.getenv("PLACE_45_5M_MIN_WALLET_RESERVE", "50") or 50)))
 
 
 def _update_kelly_from_balance(bal: float) -> None:
@@ -352,15 +305,21 @@ def get_usdc_balance(wallet_address: str) -> float:
 
 
 async def fetch_positions(wallet: str) -> list:
-    """Obtener posiciones de la wallet desde Data API."""
+    """Obtener posiciones de la wallet desde Data API. Usa cliente HTTP compartido si existe."""
     if not wallet:
         return []
     try:
-        async with httpx.AsyncClient(timeout=DATA_API_HTTP_TIMEOUT) as c:
-            r = await c.get(POSITIONS_URL, params={"user": wallet})
+        client = _http_client
+        if client is None:
+            client = httpx.AsyncClient(timeout=DATA_API_HTTP_TIMEOUT)
+        try:
+            r = await client.get(POSITIONS_URL, params={"user": wallet})
             r.raise_for_status()
             data = r.json()
             return data if isinstance(data, list) else []
+        finally:
+            if client is not _http_client and client is not None:
+                await client.aclose()
     except Exception as e:
         log.debug("fetch_positions: %s", e)
         return []
@@ -395,6 +354,10 @@ def next_market_timestamps(now_ts: int) -> list[int]:
 
 _mkt_info_cache: dict[str, tuple[dict, float]] = {}
 _MKT_INFO_TTL = 20.0  # s — mercados 5m duran 300s, 20s de caché es seguro
+_MKT_INFO_CACHE_MAX = 64  # evitar crecimiento indefinido en sesiones largas
+
+# Cliente HTTP compartido (Gamma + Data API): reutiliza conexiones, menos latencia.
+_http_client: httpx.AsyncClient | None = None
 
 
 async def get_market_info(slug: str, force: bool = False) -> dict:
@@ -408,11 +371,19 @@ async def get_market_info(slug: str, force: bool = False) -> dict:
         if now_m - _ts < _MKT_INFO_TTL and not _cached.get("closed"):
             return _cached
 
+    # Evitar crecimiento indefinido del caché en sesiones largas
+    if len(_mkt_info_cache) >= _MKT_INFO_CACHE_MAX:
+        _oldest = min(_mkt_info_cache.items(), key=lambda x: x[1][1])
+        _mkt_info_cache.pop(_oldest[0], None)
+
     last_err: Exception | None = None
-    for attempt in range(3):
-        try:
-            async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
-                r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
+    use_client = _http_client
+    if use_client is None:
+        use_client = httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT)
+    try:
+        for attempt in range(3):
+            try:
+                r = await use_client.get(f"{GAMMA_URL}/events", params={"slug": slug})
                 r.raise_for_status()
                 data = r.json()
                 if not data:
@@ -432,19 +403,22 @@ async def get_market_info(slug: str, force: bool = False) -> dict:
                 }
                 _mkt_info_cache[slug] = (result, time.monotonic())
                 return result
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as e:
-            last_err = e
-            _retryable = isinstance(e, (httpx.TimeoutException, httpx.ConnectError)) or (
-                getattr(e, "response", None) is not None and getattr(e.response, "status_code", 0) >= 500
-            )
-            if attempt < 2 and _retryable:
-                _wait = 1.0 * (attempt + 1)
-                log.debug(" Gamma API %s para %s — reintento %d/3 en %.1fs", type(e).__name__, slug[:30], attempt + 2, _wait)
-                await asyncio.sleep(_wait)
-                continue
-            raise
-        except Exception:
-            raise
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as e:
+                last_err = e
+                _retryable = isinstance(e, (httpx.TimeoutException, httpx.ConnectError)) or (
+                    getattr(e, "response", None) is not None and getattr(e.response, "status_code", 0) >= 500
+                )
+                if attempt < 2 and _retryable:
+                    _wait = 1.0 * (attempt + 1)
+                    log.debug(" Gamma API %s para %s — reintento %d/3 en %.1fs", type(e).__name__, slug[:30], attempt + 2, _wait)
+                    await asyncio.sleep(_wait)
+                    continue
+                raise
+            except Exception:
+                raise
+    finally:
+        if use_client is not _http_client and use_client is not None:
+            await use_client.aclose()
     if last_err:
         raise last_err
     raise ValueError(f"No event found for slug: {slug}")
@@ -1456,9 +1430,10 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     n_resolved = n_both + n_one + bails
     fill_real  = min(1.0, n_both / n_resolved) if n_resolved > 0 else None
     fill_model = P_BOTH_FILL_MODEL
-    if n_entered > 0:
+    if n_resolved > 0 or n_entered > 0:
         _sect("Fill Rate")
-        _bl(f"   Entrados: {n_entered}   {C.G}✓ Ambos: {n_both}{C.X}   {C.Y}½ Single: {n_one}{C.X}   {C.R}✗ Bail: {bails}{C.X}")
+        # Resueltos = denominador del fill (both+single+bail); así el % se entiende de un vistazo
+        _bl(f"   Resueltos: {n_resolved}   {C.G}✓ Ambos: {n_both}{C.X}   {C.Y}½ Single: {n_one}{C.X}   {C.R}✗ Bail: {bails}{C.X}")
         if fill_real is not None:
             fill_col = (C.G if fill_real >= fill_model * 0.85
                         else C.Y if fill_real >= fill_model * 0.60
@@ -1471,6 +1446,26 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
         log.debug("[FILL_SUMMARY] entered=%d both=%d one=%d bail=%d fill_real=%s",
                   n_entered, n_both, n_one, bails,
                   f"{fill_real:.3f}" if fill_real is not None else "N/A")
+        # Sanity: avisar si fill real se aleja mucho del modelo (cambio de régimen o bug)
+        if fill_real is not None and n_resolved >= 3:
+            if fill_real < 0.60:
+                log.warning(
+                    "[FILL] Fill real %.0f%% muy por debajo del modelo %.0f%% — revisar mercados o recalibrar.",
+                    fill_real * 100, fill_model * 100,
+                )
+                _alert(
+                    f"⚠️ [5m] Fill real {fill_real:.0%} muy bajo (modelo {fill_model:.0%}). Revisar o recalibrar.",
+                    "warn", "place_45_5m",
+                )
+            elif fill_real > 0.95:
+                log.warning(
+                    "[FILL] Fill real %.0f%% muy por encima del modelo %.0f%% — considerar subir PLACE_45_5M_P_BOTH_FILL_MODEL.",
+                    fill_real * 100, fill_model * 100,
+                )
+                _alert(
+                    f"📈 [5m] Fill real {fill_real:.0%} muy alto (modelo {fill_model:.0%}). Valorar subir P_BOTH_FILL_MODEL.",
+                    "info", "place_45_5m",
+                )
 
     # ── POSICIONES ABIERTAS ─────────────────────────────────────────────────
     if merged:
@@ -1542,7 +1537,7 @@ async def run():
     _start_redeem_r_listener()
     if sys.stdin.isatty():
         log.info(" %sConsola: pulsa **r** para Redeem all.%s\n", C.Y, C.X)
-    if not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip():
+    if not (TELEGRAM_ALLOWED_CHAT_IDS or "").strip():
         log.info(" %sAlertas Telegram: no se enviarán (configura TELEGRAM_ALLOWED_CHAT_IDS y ejecuta telegram_bot.py).%s", C.Y, C.X)
     # Balance CLOB + AUTO MIN_WALLET_RESERVE basado en Kelly
     global _session_start_bal
@@ -1565,7 +1560,7 @@ async def run():
         if SESSION_STOP_LOSS_PCT < 0:
             log.info(" Stop-loss sesión  : %.0f%% — no nuevas entradas si balance cae tanto (solo redeems/bails)", SESSION_STOP_LOSS_PCT)
         recommended = BUDGET_PER_MARKET
-        _auto_approve_enabled = os.getenv("PLACE_45_5M_AUTO_APPROVE", "false").strip().lower() in ("true", "1", "yes")
+        _auto_approve_enabled = _CONFIG_AUTO_APPROVE
         if clob_allow == 0.0 and _auto_approve_enabled:
             log.warning("%s[AUTO-APPROVE] Allowance=0, intentando auto-aprobación on-chain...%s", C.Y, C.X)
             try:
@@ -1612,10 +1607,21 @@ async def run():
     _btc_task: asyncio.Task | None = None
 
     _write_pid_file()
+    global _http_client
+    _http_client = httpx.AsyncClient(
+        timeout=max(int(GAMMA_HTTP_TIMEOUT), int(DATA_API_HTTP_TIMEOUT or 5))
+    )
     _btc_task = asyncio.create_task(btc_feed.start())
 
     async def _cleanup_feeds() -> None:
-        """Cancelar tasks de WS al salir del bot."""
+        """Cancelar tasks de WS y cliente HTTP compartido al salir del bot."""
+        global _http_client
+        if _http_client:
+            try:
+                await _http_client.aclose()
+            except Exception:
+                pass
+            _http_client = None
         try:
             if _btc_task and not _btc_task.done():
                 _btc_task.cancel()
@@ -1898,7 +1904,7 @@ async def run():
                 failed_shares = SHARES_DOWN if up_id else SHARES_UP
                 success_token = mkt["up_token"] if up_id else mkt["dn_token"]
                 await asyncio.sleep(0.35)  # breve pausa antes de retry
-                failed_fee_bps = get_fee_rate_bps(failed_token, client)
+                failed_fee_bps = await asyncio.to_thread(get_fee_rate_bps, failed_token, client)
                 retry_id = await place_order(client, failed_token, failed_label, failed_shares, PRICE, fee_bps=failed_fee_bps)
                 if retry_id:
                     placed = 2

@@ -27,16 +27,24 @@ except ImportError:
 # Madrid in Feb = CET = UTC+1 (Windows may lack tzdata, so fallback)
 MADRID_TZ = timezone(timedelta(hours=1))
 
-# Raíz del repo (script en scripts/bots/)
-_PROJECT_ROOT = Path(__file__).resolve().parent
-while _PROJECT_ROOT.name != "scripts":
-    _PROJECT_ROOT = _PROJECT_ROOT.parent
-PROJECT_ROOT = str(_PROJECT_ROOT.parent)
-sys.path.insert(0, PROJECT_ROOT)
-os.chdir(PROJECT_ROOT)
+# Raíz del repo y config común (paths + .env cargado una vez)
+_root = Path(__file__).resolve().parent.parent.parent  # scripts/bots -> scripts -> repo
+sys.path.insert(0, str(_root))
+from src.config import (
+    PROJECT_ROOT,
+    LOG_DIR,
+    DATA_DIR,
+    PLACE_45_5M_KELLY_FRACTION,
+    PLACE_45_5M_MAX_MARKETS,
+    PLACE_45_5M_BAIL_PRICE,
+    PLACE_45_5M_BAIL_BTC_PCT,
+    PLACE_45_5M_MIN_BAIL_BID,
+    PLACE_45_5M_REDEEM_INTERVAL_SECONDS,
+    PLACE_45_5M_LOOP_INTERVAL_SECONDS,
+    PLACE_45_5M_AUTO_APPROVE,
+)
 
-from dotenv import load_dotenv
-load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+os.chdir(PROJECT_ROOT)
 
 import httpx
 from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
@@ -78,8 +86,6 @@ E = {
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"
 USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
-LOG_DIR = Path(PROJECT_ROOT) / "logs"
-DATA_DIR = Path(PROJECT_ROOT) / "data"
 RESTART_REQUEST_FILE = DATA_DIR / "restart_request.txt"
 PAUSE_PLACE_45_FILE = DATA_DIR / "pause_place_45.txt"
 PAUSE_PLACE_45_5M_FILE = DATA_DIR / "pause_place_45_5m.txt"
@@ -88,7 +94,7 @@ PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
 # ROI 24h baseline (resets daily at 00:00 Madrid)
 ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
 # ROI general baseline: leído de data/roi_baseline.json (editable manualmente)
-_ROI_GENERAL_FILE = Path(PROJECT_ROOT) / "data" / "roi_baseline.json"
+_ROI_GENERAL_FILE = DATA_DIR / "roi_baseline.json"
 # Datos de sesión activa del bot 5m (escrito por place_45_5m.py cada ~100s)
 SESSION_5M_FILE = DATA_DIR / "session_5m.json"
 # Baseline de sesión gestionado por Telegram: rastrea el PID del bot para detectar
@@ -792,22 +798,21 @@ def get_place_45_params() -> str:
 
 
 def get_place_45_5m_params() -> str:
-    """Parámetros actuales de place_45_5m (BTC 5m) desde .env."""
-    def e(k, d): return os.getenv(k, d)
+    """Parámetros actuales de place_45_5m (BTC 5m) desde config común."""
     lines = [
-        f"🤖 place_45_5m  —  BTC 5 min  ⚙️",
+        "🤖 place_45_5m  —  BTC 5 min  ⚙️",
         "",
-        f"💰 Kelly fraction : {e('PLACE_45_5M_KELLY_FRACTION','0.10')}",
-        f"📈 Max mercados   : {e('PLACE_45_5M_MAX_MARKETS_EXPOSURE','3')}",
-        f"🎯 Precio entrada : 0.45",
-        f"🛡 Bail price     : {e('PLACE_45_5M_BAIL_PRICE','0.68')}",
-        f"📡 Bail BTC %     : {e('PLACE_45_5M_BAIL_BTC_PCT','0.35')} %",
-        f"📊 Min bail bid   : {e('PLACE_45_5M_MIN_BAIL_BID','0.04')}",
-        f"🔄 Redeem int.    : {e('PLACE_45_5M_REDEEM_INTERVAL_SECONDS','30')} s",
-        f"⏱ Loop interval  : {e('PLACE_45_5M_LOOP_INTERVAL_SECONDS','0.25')} s",
-        f"✅ Auto-approve   : {e('PLACE_45_5M_AUTO_APPROVE','false')}",
+        f"💰 Kelly fraction : {PLACE_45_5M_KELLY_FRACTION}",
+        f"📈 Max mercados   : {PLACE_45_5M_MAX_MARKETS}",
+        "🎯 Precio entrada : 0.45",
+        f"🛡 Bail price     : {PLACE_45_5M_BAIL_PRICE}",
+        f"📡 Bail BTC %     : {PLACE_45_5M_BAIL_BTC_PCT} %",
+        f"📊 Min bail bid   : {PLACE_45_5M_MIN_BAIL_BID}",
+        f"🔄 Redeem int.    : {PLACE_45_5M_REDEEM_INTERVAL_SECONDS} s",
+        f"⏱ Loop interval  : {PLACE_45_5M_LOOP_INTERVAL_SECONDS} s",
+        f"✅ Auto-approve   : {str(PLACE_45_5M_AUTO_APPROVE).lower()}",
         "",
-        "_Variables: PLACE_45_5M_* en .env_",
+        "_Config: src.config (PLACE_45_5M_* en .env)_",
     ]
     return "\n".join(lines)
 
@@ -1711,6 +1716,8 @@ def main():
 
         if _alert_chat_ids:
             _LEVEL_EMOJI = {"info": "ℹ️", "warn": "⚠️", "error": "🔴", "critical": "🚨", "gain": "💰"}
+            _summary_after_alert_sec = max(60, int(os.getenv("TELEGRAM_SUMMARY_AFTER_ALERT_SECONDS", "120")))
+            _summary_follow_up_job: list = [None]  # job programado para reenviar dashboard; se cancela si llega otra alerta
 
             def _format_alert(entry: dict) -> str:
                 level = entry.get("level", "info")
@@ -1725,6 +1732,23 @@ def main():
                     return _tg_safe(f"💰 {msg}")
                 emoji = _LEVEL_EMOJI.get(level, "ℹ️")
                 return _tg_safe(f"{emoji} {msg}")
+
+            async def _send_summary_follow_up(context: ContextTypes.DEFAULT_TYPE) -> None:
+                """Envía el dashboard a los chats de alertas para que quede como último mensaje (tras alertas)."""
+                _summary_follow_up_job[0] = None
+                try:
+                    text = await build_dashboard_text_async()
+                except Exception as e:
+                    log.exception("summary follow-up después de alerta")
+                    text = f"{E['chart']} **Dashboard**\n\n{E['warn']} Error: {_escape_md(str(e))}"
+                for cid in _alert_chat_ids:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=cid, text=_tg_safe(text),
+                            reply_markup=main_keyboard(), parse_mode="Markdown",
+                        )
+                    except Exception:
+                        pass
 
             async def _send_pending_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
                 from src.utils.alerts import read_pending_alerts
@@ -1742,6 +1766,13 @@ def main():
                             pass
                     # delay entre mensajes para no saturar rate-limit de Telegram
                     await asyncio.sleep(0.35)
+                # Tras enviar alertas, programar envío del dashboard en N segundos para que quede como último mensaje
+                if pending and getattr(context.application, "job_queue", None) is not None:
+                    if _summary_follow_up_job[0] is not None:
+                        _summary_follow_up_job[0].schedule_removal()
+                    _summary_follow_up_job[0] = context.application.job_queue.run_once(
+                        _send_summary_follow_up, _summary_after_alert_sec, name="summary_after_alert"
+                    )
 
             if getattr(app, "job_queue", None) is not None:
                 app.job_queue.run_repeating(_send_pending_alerts, interval=15, first=10,

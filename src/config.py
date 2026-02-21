@@ -1,0 +1,90 @@
+"""
+Configuración común para place_45_5m y telegram_bot.
+Carga .env una vez y expone paths y constantes compartidas.
+No afecta a la velocidad ni frecuencia de llamadas a APIs (solo lectura al arranque).
+"""
+
+import os
+from pathlib import Path
+
+# Raíz del repo (este archivo está en src/config.py)
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = str(_PROJECT_ROOT)
+LOG_DIR = _PROJECT_ROOT / "logs"
+DATA_DIR = _PROJECT_ROOT / "data"
+
+# Cargar .env una sola vez al importar el módulo
+from dotenv import load_dotenv
+load_dotenv(Path(PROJECT_ROOT) / ".env")
+
+
+def _env(key: str, default: str = "") -> str:
+    return (os.getenv(key) or default).strip()
+
+
+def _env_float(key: str, default: float = 0.0) -> float:
+    try:
+        v = _env(key)
+        return float(v) if v else default
+    except ValueError:
+        return default
+
+
+def _env_int(key: str, default: int = 0) -> int:
+    try:
+        v = _env(key)
+        return int(float(v)) if v else default
+    except ValueError:
+        return default
+
+
+def _env_bool(key: str, default: bool = False) -> bool:
+    return _env(key).lower() in ("true", "1", "yes") if os.getenv(key) else default
+
+
+# --- place_45_5m: todas las constantes (una sola lectura al importar) ---
+def _env_float_5m(key_5m: str, key_15m: str, default: float) -> float:
+    v = _env_float(key_5m)
+    if v != 0.0:
+        return v
+    return _env_float(key_15m, default)
+
+# Presupuesto y mercados
+PLACE_45_5M_MAX_BUDGET_PER_MARKET = _env_float("PLACE_45_5M_MAX_BUDGET_PER_MARKET", 0.0)
+PLACE_45_5M_MAX_MARKETS = max(1, _env_int("PLACE_45_5M_MAX_MARKETS", 4))
+
+# Kelly
+PLACE_45_5M_KELLY_ENABLED = _env_bool("PLACE_45_5M_KELLY_ENABLED", True)
+PLACE_45_5M_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_5M_KELLY_FRACTION", 0.10)))
+
+# Bail y fill
+PLACE_45_5M_BAIL_PRICE = max(0.51, min(0.95, _env_float_5m("PLACE_45_5M_BAIL_PRICE", "PLACE_45_BAIL_PRICE", 0.68)))
+PLACE_45_5M_TAKER_FEE_AT_BAIL = max(0.0, min(0.05, _env_float("PLACE_45_5M_TAKER_FEE_AT_BAIL", 0.011)))
+PLACE_45_5M_BAIL_BTC_PCT = _env_float_5m("PLACE_45_5M_BAIL_BTC_PCT", "PLACE_45_BAIL_BTC_PCT", 0.35)
+PLACE_45_5M_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_5M_P_BOTH_FILL_MODEL", 0.78)))
+PLACE_45_5M_SESSION_STOP_LOSS_PCT = _env_float("PLACE_45_5M_SESSION_STOP_LOSS_PCT", 0.0)
+PLACE_45_5M_MIN_BAIL_BID = max(0.0, _env_float_5m("PLACE_45_5M_MIN_BAIL_BID", "PLACE_45_MIN_BAIL_BID", 0.04))
+
+# Redeem e intervalos (velocidad/APIs: mismos valores que antes, solo centralizados)
+PLACE_45_5M_MAX_REDEEMS_PER_RUN = max(0, _env_int("PLACE_45_5M_MAX_REDEEMS_PER_RUN", 5))
+_relay_delay = _env_float("PLACE_45_5M_RELAYER_DELAY_BETWEEN_REDEEMS", -1.0)
+if _relay_delay < 0:
+    _relay_delay = _env_float("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", 3.0)
+PLACE_45_5M_RELAYER_DELAY = max(0.0, _relay_delay)
+PLACE_45_5M_REDEEM_INTERVAL_SECONDS = max(0, _env_int("PLACE_45_5M_REDEEM_INTERVAL_SECONDS", 30))
+PLACE_45_5M_LOOP_INTERVAL_SECONDS = max(0.25, _env_float("PLACE_45_5M_LOOP_INTERVAL_SECONDS", 0.25))
+PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL = max(1.0, min(10.0, _env_float("PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL", 2.0)))
+PLACE_45_5M_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("PLACE_45_5M_GAMMA_HTTP_TIMEOUT", 10)))
+
+# On-chain fallback
+PLACE_45_5M_AUTO_ONCHAIN_ON_429 = _env_bool("PLACE_45_5M_AUTO_ONCHAIN_ON_429", True)
+PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS = max(0, _env_int("PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS", 43200))
+PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN = max(0, _env_int("PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN", 1))
+
+# Reserva y auto-approve
+PLACE_45_5M_MIN_WALLET_RESERVE = max(1.0, min(1000.0, _env_float("PLACE_45_5M_MIN_WALLET_RESERVE", 50.0)))
+PLACE_45_5M_AUTO_APPROVE = _env_bool("PLACE_45_5M_AUTO_APPROVE", False)
+
+# --- Telegram ---
+TELEGRAM_BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN")
+TELEGRAM_ALLOWED_CHAT_IDS = _env("TELEGRAM_ALLOWED_CHAT_IDS")
