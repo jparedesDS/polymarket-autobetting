@@ -1308,7 +1308,7 @@ async def run():
 
             # --- A partir de aquí sí imprimimos la cabecera del mercado ---
             log.info("%s%s%s", C.B, "=" * 55, C.X)
-            log.info("%s MARKET [5m]: %s%s", C.B, mkt["title"][:50], C.X)
+            log.info("%s MARKET [5m]: %s%s", C.B, mkt.get("title", slug)[:50], C.X)
             log.info("%s Slug: %s | Starts in: %ds%s", C.B, slug, max(0, secs_until), C.X)
 
             # --- Depth check (Becker 2025): liquidez asimétrica → riesgo ejecución no-atómica ---

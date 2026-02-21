@@ -997,7 +997,7 @@ async def try_redeem_all(client, relayer, past_markets: dict):
         cost_est = (up_bal + dn_bal) * PRICE
         gain_est = winning_shares * 1.0 - cost_est
         log.info(" [REDEEM] %s (UP=%.1f, DN=%.1f) est. gain=$%.2f",
-                 mkt["title"][:50], up_bal, dn_bal, gain_est)
+                 mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
         log.debug("[REDEEM] slug=%s up_bal=%.1f dn_bal=%.1f cost_est=$%.2f gain_est=$%.2f",
                   slug, up_bal, dn_bal, cost_est, gain_est)
 
@@ -1388,7 +1388,7 @@ async def run():
             secs_until = ts - now
 
             log.debug("=" * 55)
-            log.debug(" MARKET: %s | Starts in: %ds", mkt["title"][:50], max(0, secs_until))
+            log.debug(" MARKET: %s | Starts in: %ds", mkt.get("title", slug)[:50], max(0, secs_until))
 
             if not ws_feed.is_connected:
                 await ws_feed.start([mkt["up_token"], mkt["dn_token"]])
