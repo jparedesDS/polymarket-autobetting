@@ -67,6 +67,7 @@ for _mod_logger_name in ("src.bot.ws_btc_price_feed", "src.bot.ws_book_feed"):
 
 PAUSE_FILE = os.path.join(PROJECT_ROOT, "data", "pause_place_45_5m.txt")
 PID_FILE = os.path.join(PROJECT_ROOT, "data", "place_45_5m.pid")
+SESSION_DATA_FILE = Path(PROJECT_ROOT) / "data" / "session_5m.json"
 
 # Wallet (para resumen USDC.e al salir)
 WALLET_ADDRESS = ""
@@ -438,6 +439,24 @@ def _write_pid_file():
     os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
+
+
+def _write_session_data(clob_bal: float) -> None:
+    """Escribe el estado de sesión actual a data/session_5m.json para que Telegram lo lea."""
+    try:
+        import json as _json
+        SESSION_DATA_FILE.parent.mkdir(exist_ok=True)
+        SESSION_DATA_FILE.write_text(
+            _json.dumps({
+                "session_start_bal": _session_start_bal,
+                "clob_bal": clob_bal,
+                "gain_estimate": SESSION_STATS.get("total_gain_estimate", 0.0),
+                "ts": time.time(),
+            }),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
 
 def _remove_pid_file():
@@ -1392,6 +1411,7 @@ async def run():
     clob_bal, clob_allow = await get_collateral_balance_allowance(client)
     if clob_bal >= 0 and clob_allow >= 0:
         _session_start_bal = clob_bal
+        _write_session_data(clob_bal)
         log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
         if KELLY_ENABLED and clob_bal > 0:
             kelly_reserve_pct = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
@@ -1412,7 +1432,10 @@ async def run():
                 _ok = await ensure_allowances(_pk, log)
                 if _ok:
                     clob_bal, clob_allow = await get_collateral_balance_allowance(client, force=True)
-                    log.info("%s[AUTO-APPROVE] ✓ Allowance ahora $%.2f — listo para operar%s", C.G, clob_allow, C.X)
+                    # La API CLOB devuelve "0" cuando el allowance on-chain es max_uint256 (ilimitado).
+                    _allow_disp = "∞ (max)" if clob_allow == 0.0 else f"${clob_allow:.2f}"
+                    log.info("%s[AUTO-APPROVE] ✓ Allowances on-chain OK (%s) — listo para operar%s",
+                             C.G, _allow_disp, C.X)
                 else:
                     log.error("%s[AUTO-APPROVE] ✗ Fallo — verifica POL gas y conexión Polygon%s", C.R, C.X)
             except Exception as _ae:
@@ -1578,12 +1601,12 @@ async def run():
                 continue
 
             try:
-                # Paralelizar get_orders + get_collateral_balance (ahorra ~300-500ms)
-                _orders_res, (clob_bal, _) = await asyncio.gather(
-                    asyncio.to_thread(client.get_orders),
-                    get_collateral_balance_allowance(client),
-                )
-                live_orders = _orders_res if isinstance(_orders_res, list) else []
+                # Secuencial para evitar carrera en el pool de conexiones del SDK
+                # (asyncio.gather con dos to_thread sobre el mismo client causaba
+                # "deque mutated during iteration" en urllib3).
+                _orders_res = await asyncio.to_thread(client.get_orders)
+                clob_bal, _ = await get_collateral_balance_allowance(client)
+                live_orders = list(_orders_res) if _orders_res is not None else []
                 market_tokens = {mkt["up_token"], mkt["dn_token"]}
                 existing = [o for o in live_orders
                             if o.get("status") == "LIVE"
@@ -1719,6 +1742,7 @@ async def run():
         loop_count += 1
         if loop_count % 20 == 0:
             _cb = clob_bal if clob_bal >= 0 else 0.0  # type: ignore[name-defined]
+            _write_session_data(_cb)
             parts: list[str] = []
             for _ts_k, (_up_p, _dn_p) in sorted(last_ws_prices.items()):
                 _raw_title = past_markets.get(_ts_k, {}).get("title", "")

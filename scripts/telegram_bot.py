@@ -83,6 +83,8 @@ PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
 ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
 # ROI general baseline: leído de data/roi_baseline.json (editable manualmente)
 _ROI_GENERAL_FILE = Path(PROJECT_ROOT) / "data" / "roi_baseline.json"
+# Datos de sesión activa del bot 5m (escrito por place_45_5m.py cada ~100s)
+SESSION_5M_FILE = DATA_DIR / "session_5m.json"
 
 
 def _load_roi_general() -> tuple[float, str, str]:
@@ -100,6 +102,24 @@ def _load_roi_general() -> tuple[float, str, str]:
 
 
 ROI_GENERAL_BASELINE_USD, ROI_GENERAL_DATE, ROI_GENERAL_DATE_LABEL = _load_roi_general()
+
+
+def _read_session_5m() -> dict | None:
+    """Lee el último estado de sesión del bot 5m (data/session_5m.json).
+
+    Devuelve dict con session_start_bal, clob_bal, gain_estimate, ts
+    o None si el fichero no existe / está desactualizado (>15 min).
+    """
+    try:
+        data = json.loads(SESSION_5M_FILE.read_text(encoding="utf-8"))
+        # Descartar si el fichero tiene más de 15 minutos (bot parado)
+        if time.time() - float(data.get("ts", 0)) > 900:
+            return None
+        return data
+    except Exception:
+        return None
+
+
 # Cooldown para "Restart Telegram bot": evita bucle por updates reenviados o clics repetidos
 TELEGRAM_RESTART_COOLDOWN_FILE = DATA_DIR / "telegram_restart_cooldown.txt"
 TELEGRAM_RESTART_COOLDOWN_SECONDS = 45
@@ -446,6 +466,27 @@ async def build_dashboard_text_async() -> str:
 
     # ── RENDIMIENTO ───────────────────────────────────────────────────────────
     roi_lines = []
+
+    # ROI de sesión activa: leído de data/session_5m.json (escrito por el bot cada ~100s)
+    _sess = _read_session_5m()
+    if _sess is not None:
+        _start = float(_sess.get("session_start_bal", 0))
+        _cur   = float(_sess.get("clob_bal", 0))
+        _gain  = float(_sess.get("gain_estimate", 0))
+        _age   = int(time.time() - float(_sess.get("ts", 0)))
+        if _start > 0 and _cur >= 0:
+            _ses_pnl = _cur - _start
+            _ses_pct = 100.0 * _ses_pnl / _start
+            _arr = "▲" if _ses_pct >= 0 else "▼"
+            _sgn = "+" if _ses_pnl >= 0 else ""
+            _age_s = f"{_age // 60}m" if _age >= 60 else f"{_age}s"
+            _gain_s = f"  \\(\\+${_gain:.2f} redeems\\)" if _gain > 0 else ""
+            roi_lines.append(
+                f"  {_arr} Esta sesión      "
+                f"*{_sgn}${_ses_pnl:.2f}*  _\\({_sgn}{_ses_pct:.1f}%\\)_{_gain_s}"
+                f"\n    _inicio: ${_start:.2f} · CLOB: ${_cur:.2f} · hace {_age_s}_"
+            )
+
     if roi_24h_pct is not None:
         arr  = "▲" if roi_24h_pct >= 0 else "▼"
         sign = "+" if roi_24h_pct >= 0 else ""

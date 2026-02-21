@@ -65,35 +65,28 @@ def redeem_one_market_onchain(condition_id: str, neg_risk: bool) -> tuple[bool, 
     calldata = "0x" + (selector + params).hex()
     timeout = 15
 
-    # Nonce y gas desde el primer RPC de la lista que responda (misma lista que para enviar)
-    nonce = None
-    gas_price = None
-    for url in _rpc_urls():
-        try:
-            w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
-            nonce = w3.eth.get_transaction_count(account.address, "pending")
-            gas_price = w3.eth.gas_price
-            break
-        except Exception:
-            continue
-    if nonce is None or gas_price is None:
-        raise RuntimeError("No se pudo conectar a ningún RPC para nonce/gas. Revisa POLYGON_RPC o red.")
-    tx = {
+    # Nonce y firma se obtienen dentro del bucle por RPC para evitar "nonce too low":
+    # si el primer RPC falla al enviar y pasamos al siguiente, el nonce podría haber
+    # cambiado (otras txs confirmadas). Re-firmar con nonce fresco en cada intento.
+    tx_base = {
         "from": account.address,
         "to": target,
         "data": calldata,
         "value": 0,
         "gas": 300_000,
-        "gasPrice": int(gas_price * 1.1),
         "chainId": CHAIN_ID,
-        "nonce": nonce,
     }
-    signed = account.sign_transaction(tx)
 
     last_err = None
+    connected = False
     for url in _rpc_urls():
         try:
             w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
+            nonce = w3.eth.get_transaction_count(account.address, "pending")
+            gas_price = w3.eth.gas_price
+            connected = True
+            tx = {**tx_base, "gasPrice": int(gas_price * 1.1), "nonce": nonce}
+            signed = account.sign_transaction(tx)
             tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
             receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
             gas_used = receipt.get("gasUsed", 0)
@@ -108,14 +101,17 @@ def redeem_one_market_onchain(condition_id: str, neg_risk: bool) -> tuple[bool, 
         except Exception as e:
             last_err = e
             err_str = str(e).strip()
-            # Si es 400, probar otro RPC (algunos nodos rechazan la tx)
-            if "400" in err_str or "Bad Request" in err_str:
+            # Sin conexión al RPC: probar el siguiente
+            if not connected:
                 continue
-            # Otros errores (ej. insufficient funds): no tiene sentido probar más RPCs
+            # Error de fondos/gas: no tiene sentido probar más RPCs
             if "insufficient" in err_str.lower() or "funds" in err_str.lower() or "gas" in err_str.lower():
                 raise
+            # 400 o cualquier otro error de envío: probar siguiente RPC con nonce fresco
             continue
 
+    if not connected:
+        raise RuntimeError("No se pudo conectar a ningún RPC. Revisa POLYGON_RPC o red.")
     if last_err is not None:
         err_msg = str(last_err).strip()
         if "400" in err_msg or "Bad Request" in err_msg:
