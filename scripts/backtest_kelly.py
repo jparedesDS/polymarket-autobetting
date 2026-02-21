@@ -356,14 +356,16 @@ def monte_carlo(
     std_ret  = statistics.stdev(returns) if n > 1 else 0.0
     cv_edge  = (std_ret / abs(mean_ret)) if abs(mean_ret) > 1e-9 else float("inf")
 
-    drawdowns = []
-    finals    = []
+    drawdowns  = []
+    finals     = []
+    min_equities = []
 
     for _ in range(n_sims):
         path   = [rng.choice(returns) for _ in range(n)]
         equity = 1.0
         peak   = 1.0
         max_dd = 0.0
+        min_eq = 1.0
         for r in path:
             equity = max(0.0001, equity * (1.0 + kelly_f * r))
             if equity > peak:
@@ -371,12 +373,20 @@ def monte_carlo(
             dd = (peak - equity) / peak
             if dd > max_dd:
                 max_dd = dd
+            if equity < min_eq:
+                min_eq = equity
         drawdowns.append(max_dd * 100)
         finals.append(equity)
+        min_equities.append(min_eq)
 
     drawdowns.sort()
     finals.sort()
     n_d = len(drawdowns)
+
+    # Probabilidad de ruina: fracción de paths donde el equity cayó por debajo del umbral
+    p_ruin_50 = sum(1 for m in min_equities if m < 0.50) / n_sims  # cayó a < 50% del capital inicial
+    p_ruin_20 = sum(1 for m in min_equities if m < 0.20) / n_sims  # cayó a < 20%
+    p_ruin_10 = sum(1 for m in min_equities if m < 0.10) / n_sims  # cayó a < 10% (ruina práctica)
 
     return {
         "drawdowns_pct" : drawdowns,
@@ -390,6 +400,9 @@ def monte_carlo(
         "p99_dd"        : drawdowns[int(n_d * 0.99)],
         "p05_eq"        : finals[int(n_d * 0.05)],
         "p50_eq"        : finals[n_d // 2],
+        "p_ruin_50"     : p_ruin_50,
+        "p_ruin_20"     : p_ruin_20,
+        "p_ruin_10"     : p_ruin_10,
     }
 
 
@@ -604,25 +617,29 @@ def main():
     # ── 6. Tabla de resultados MC ─────────────────────────────────────────────
     print_section(f"5. TABLA MONTE CARLO - Drawdown maximo (P95<{args.dd_limit:.0f}% = zona segura)")
 
-    hdr = f"  {'Kelly':>6}  {'P50 DD':>7}  {'P90 DD':>7}  {'P95 DD':>7}  {'P99 DD':>7}  {'P5 eq':>8}  {'P50 eq':>8}  Nota"
+    hdr = f"  {'Kelly':>6}  {'P50 DD':>7}  {'P95 DD':>7}  {'P99 DD':>7}  {'P5 eq':>8}  {'P50 eq':>8}  {'P(ruin<50%)':>12}  {'P(ruin<10%)':>12}  Nota"
     print(hdr)
     print("  " + _sep("-", len(hdr) - 2))
 
     for frac, mc in grid.items():
         p50 = mc["p50_dd"]
-        p90 = mc["p90_dd"]
         p95 = mc["p95_dd"]
         p99 = mc["p99_dd"]
         p5e = mc["p05_eq"]
         p50e= mc["p50_eq"]
+        pr50 = mc.get("p_ruin_50", 0.0)
+        pr10 = mc.get("p_ruin_10", 0.0)
 
-        col = G if p95 < args.dd_limit else (Y if p95 < args.dd_limit * 1.75 else R)
+        col    = G if p95 < args.dd_limit else (Y if p95 < args.dd_limit * 1.75 else R)
+        cr50   = G if pr50 < 0.05 else (Y if pr50 < 0.20 else R)
+        cr10   = G if pr10 < 0.01 else (Y if pr10 < 0.05 else R)
         tags = []
         if f_safe   and abs(frac - f_safe)   < 0.001: tags.append("<-- MAX SAFE")
         if f_growth and abs(frac - f_growth) < 0.001: tags.append("<-- MAX GROWTH")
         if args.kelly and abs(frac - args.kelly) < 0.001: tags.append("<-- TU CONFIG")
         tag = "  ".join(tags)
-        print(f"  {frac:>5.1%}  {col}{p50:>6.1f}%  {p90:>6.1f}%  {p95:>6.1f}%  {p99:>6.1f}%{X}  {p5e:>7.3f}x  {p50e:>7.3f}x  {tag}")
+        print(f"  {frac:>5.1%}  {col}{p50:>6.1f}%  {p95:>6.1f}%  {p99:>6.1f}%{X}  {p5e:>7.3f}x  {p50e:>7.3f}x  "
+              f"{cr50}{pr50:>11.1%}{X}  {cr10}{pr10:>11.1%}{X}  {tag}")
 
     # Histograma del Kelly recomendado
     if f_safe and f_safe in grid:
@@ -719,7 +736,15 @@ def main():
 
     print()
     if f_safe:
-        p95_safe = grid[f_safe]["p95_dd"]
+        p95_safe  = grid[f_safe]["p95_dd"]
+        pr50_safe = grid[f_safe].get("p_ruin_50", 0.0)
+        pr10_safe = grid[f_safe].get("p_ruin_10", 0.0)
+        cr50 = G if pr50_safe < 0.05 else (Y if pr50_safe < 0.20 else R)
+        cr10 = G if pr10_safe < 0.01 else (Y if pr10_safe < 0.05 else R)
+        print_kv("P(bankroll < 50% inicial)",
+                 f"{cr50}{pr50_safe:.1%}{X}  en algún punto del período analizado")
+        print_kv("P(bankroll < 10% inicial)",
+                 f"{cr10}{pr10_safe:.1%}{X}  (ruina práctica)")
         diff = env_current - f_safe if args.mode == "maker" else 0
 
         if args.mode == "maker":

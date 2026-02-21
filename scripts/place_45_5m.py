@@ -157,6 +157,9 @@ BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_5M_BAIL_PRICE", os.ge
 # 0.35% equilibra cobertura (más rescates) y precisión máxima.
 # (.env: PLACE_45_5M_BAIL_BTC_PCT)
 BAIL_BTC_PCT = float(os.getenv("PLACE_45_5M_BAIL_BTC_PCT", os.getenv("PLACE_45_BAIL_BTC_PCT", "0.35")) or 0.35)
+P_BOTH_FILL_MODEL = max(0.01, min(0.99, float(os.getenv("PLACE_45_5M_P_BOTH_FILL_MODEL", "0.867") or 0.867)))
+SESSION_STOP_LOSS_PCT = float(os.getenv("PLACE_45_5M_SESSION_STOP_LOSS_PCT", "0") or 0)
+_session_start_bal: float = 0.0
 # MIN_BAIL_BID: si el bid es menor, se registra como bail tardío pero la venta sigue.
 MIN_BAIL_BID = max(0.0, float(os.getenv("PLACE_45_5M_MIN_BAIL_BID", os.getenv("PLACE_45_MIN_BAIL_BID", "0.04")) or 0.04))
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -227,6 +230,10 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     total_exp   = budget * MAX_MARKETS_EXPOSURE
     total_pct   = (total_exp / usdc_balance) * 100 if usdc_balance > 0 else 0
 
+    r_bail   = ((1.0 - BAIL_PRICE) * 0.95 - PRICE) / PRICE
+    ev_trade = P_BOTH_FILL_MODEL * (edge_pct / 100) + (1.0 - P_BOTH_FILL_MODEL) * r_bail
+    ev_col   = C.G if ev_trade > 0 else C.R
+
     log.info("%s── Kelly 5m ──────────────────────────────────────────%s", C.B, C.X)
     log.info(" Bankroll MetaMask : $%.2f USDC.e", usdc_balance)
     log.info(" Kelly f*          : %.0f%% por mercado  (env: PLACE_45_5M_KELLY_FRACTION)", KELLY_FRACTION * 100)
@@ -234,7 +241,11 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     log.info(" Exposición total  : $%.2f  (%.0f%% bankroll, %d mercados máx)",
              total_exp, total_pct, MAX_MARKETS_EXPOSURE)
     log.info(" Shares UP/DN      : %d + %d @ $%.2f", shares_up, shares_down, PRICE)
-    log.info(" Edge esperado     : +%.1f%% si ambos lados se llenan a 0.45", edge_pct)
+    log.info(" Edge si ambos     : +%.1f%%  (par completo @ $%.2f)", edge_pct, PRICE)
+    log.info(" Bail si uno llena : %.1f%%  (vende a ~$%.3f @ bail=%.2f)",
+             r_bail * 100, (1.0 - BAIL_PRICE) * 0.95, BAIL_PRICE)
+    log.info(" %sE[ROI]/trade      : %+.2f%%  (p_fill=%.0f%% bail=%.2f)%s",
+             ev_col, ev_trade * 100, P_BOTH_FILL_MODEL * 100, BAIL_PRICE, C.X)
     log.info("%s─────────────────────────────────────────────────────%s", C.B, C.X)
 
     return (budget, shares_up, shares_down)
@@ -1365,9 +1376,11 @@ async def run():
     if sys.stdin.isatty():
         log.info(" %sConsola: pulsa **r** para Redeem all.%s\n", C.Y, C.X)
     # Balance CLOB + AUTO MIN_WALLET_RESERVE basado en Kelly
+    global _session_start_bal
     clob_bal: float = 0.0
     clob_bal, clob_allow = await get_collateral_balance_allowance(client)
     if clob_bal >= 0 and clob_allow >= 0:
+        _session_start_bal = clob_bal
         log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
         if KELLY_ENABLED and clob_bal > 0:
             kelly_reserve_pct = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
@@ -1710,6 +1723,19 @@ async def run():
                 _update_kelly_from_balance(clob_bal)
                 log.debug("[Kelly] Recalculado: budget=$%.2f UP=%d DN=%d reserve=$%.2f",
                           BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, MIN_WALLET_RESERVE)
+                if SESSION_STOP_LOSS_PCT < 0 and _session_start_bal > 0:
+                    _sl_pct = (clob_bal - _session_start_bal) / _session_start_bal * 100
+                    if _sl_pct < SESSION_STOP_LOSS_PCT:
+                        log.warning(
+                            "%s[STOP-LOSS SESIÓN]%s Balance CLOB cayó %.1f%% desde inicio "
+                            "($%.2f → $%.2f, umbral %.0f%%) — considera pausar el bot.",
+                            C.R, C.X, abs(_sl_pct), _session_start_bal, clob_bal, SESSION_STOP_LOSS_PCT,
+                        )
+                        _alert(
+                            f"🛑 [5m] STOP-LOSS SESIÓN: balance cayó {abs(_sl_pct):.1f}% "
+                            f"(${_session_start_bal:.2f}→${clob_bal:.2f}, umbral {SESSION_STOP_LOSS_PCT:.0f}%)",
+                            "error", "place_45_5m",
+                        )
 
         await asyncio.sleep(LOOP_INTERVAL_SECONDS)
 

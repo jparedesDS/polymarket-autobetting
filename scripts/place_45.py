@@ -164,6 +164,12 @@ BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_BAIL_PRICE", "0.68") 
 # A 0.30% se activa 2.6x más veces con mejor precisión → más rescates.
 # (.env: PLACE_45_BAIL_BTC_PCT)
 BAIL_BTC_PCT = float(os.getenv("PLACE_45_BAIL_BTC_PCT", "0.3") or 0.3)
+# P_BOTH_FILL_MODEL: fill rate histórico (dataset MC real). Solo se usa en display y stop-loss.
+P_BOTH_FILL_MODEL = max(0.01, min(0.99, float(os.getenv("PLACE_45_P_BOTH_FILL_MODEL", "0.897") or 0.897)))
+# Stop-loss de sesión: si el balance CLOB cae X% respecto al inicio → alerta + pausa opcional.
+# 0 = desactivado. Ejemplo: -15 = pausa si balance cae >15% respecto al inicio.
+SESSION_STOP_LOSS_PCT = float(os.getenv("PLACE_45_SESSION_STOP_LOSS_PCT", "0") or 0)
+_session_start_bal: float = 0.0  # inicializado en run()
 GAMMA_URL = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"
@@ -402,6 +408,13 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     total_exp    = budget * MAX_MARKETS_EXPOSURE
     total_exp_pct= (total_exp / usdc_balance) * 100 if usdc_balance > 0 else 0
 
+    # E[ROI] esperado por trade: P_BOTH * ganancia + (1-P_BOTH) * bail_loss
+    # Ganancia si ambas llenan = (1 - 2P) / (2P)
+    # Pérdida si solo una llena + bail-out = ((1-BAIL_PRICE)*0.95 - PRICE) / PRICE
+    r_bail    = ((1.0 - BAIL_PRICE) * 0.95 - PRICE) / PRICE
+    ev_trade  = P_BOTH_FILL_MODEL * (edge_pct / 100) + (1.0 - P_BOTH_FILL_MODEL) * r_bail
+    ev_col    = C.G if ev_trade > 0 else C.R
+
     log.info("%s── Kelly Criterion ──────────────────────────────────%s", C.B, C.X)
     log.info(" Bankroll MetaMask : $%.2f USDC.e", usdc_balance)
     log.info(" Kelly f*          : %.0f%% por mercado  (env: PLACE_45_KELLY_FRACTION)", KELLY_FRACTION * 100)
@@ -409,7 +422,11 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     log.info(" Exposición total  : $%.2f  (%.0f%% bankroll, %d mercados máx)",
              total_exp, total_exp_pct, MAX_MARKETS_EXPOSURE)
     log.info(" Shares UP/DN      : %d + %d @ $%.2f", shares_up, shares_down, PRICE)
-    log.info(" Edge esperado     : +%.1f%% si ambos lados se llenan a 0.45", edge_pct)
+    log.info(" Edge si ambos     : +%.1f%%  (par completo @ $%.2f)", edge_pct, PRICE)
+    log.info(" Bail si uno llena : %.1f%%  (vende a ~$%.3f @ bail=%.2f)",
+             r_bail * 100, (1.0 - BAIL_PRICE) * 0.95, BAIL_PRICE)
+    log.info(" %sE[ROI]/trade      : %+.2f%%  (p_fill=%.0f%% bail=%.2f)%s",
+             ev_col, ev_trade * 100, P_BOTH_FILL_MODEL * 100, BAIL_PRICE, C.X)
     log.info("%s─────────────────────────────────────────────────────%s", C.B, C.X)
 
     return (budget, shares_up, shares_down)
@@ -1454,9 +1471,11 @@ async def run():
     _start_redeem_r_listener()
     if sys.stdin.isatty():
         log.info("Consola: pulsa **r** para Redeem all.")
+    global _session_start_bal
     clob_bal: float = 0.0
     clob_bal, clob_allow = await get_collateral_balance_allowance(client)
     if clob_bal >= 0 and clob_allow >= 0:
+        _session_start_bal = clob_bal  # referencia para stop-loss de sesión
         log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
         # --- AUTO MIN_WALLET_RESERVE basado en Kelly + CLOB balance ---
         if KELLY_ENABLED and clob_bal > 0:
@@ -1851,6 +1870,21 @@ async def run():
                 _update_kelly_from_balance(clob_bal)
                 log.debug("[Kelly] Recalculado: budget=$%.2f UP=%d DN=%d reserve=$%.2f",
                           BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, MIN_WALLET_RESERVE)
+                # ── Stop-loss de sesión ──────────────────────────────────────────
+                if SESSION_STOP_LOSS_PCT < 0 and _session_start_bal > 0:
+                    _sl_pct = (clob_bal - _session_start_bal) / _session_start_bal * 100
+                    if _sl_pct < SESSION_STOP_LOSS_PCT:
+                        log.warning(
+                            "%s[STOP-LOSS SESIÓN]%s Balance CLOB cayó %.1f%% desde inicio "
+                            "($%.2f → $%.2f, umbral %.0f%%) — considera pausar el bot.",
+                            C.R, C.X, abs(_sl_pct), _session_start_bal, clob_bal, SESSION_STOP_LOSS_PCT,
+                        )
+                        _alert(
+                            f"🛑 [15m] STOP-LOSS SESIÓN: balance cayó {abs(_sl_pct):.1f}% "
+                            f"(${_session_start_bal:.2f}→${clob_bal:.2f}, umbral {SESSION_STOP_LOSS_PCT:.0f}%)",
+                            "error", "place_45",
+                        )
+                # ────────────────────────────────────────────────────────────────
             _dashboard.update_wallet(clob=clob_now if clob_now >= 0 else -1.0)
             _dashboard.update_stats(
                 orders_placed=SESSION_STATS["orders_placed"],
