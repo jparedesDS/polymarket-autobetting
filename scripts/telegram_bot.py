@@ -85,6 +85,9 @@ ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
 _ROI_GENERAL_FILE = Path(PROJECT_ROOT) / "data" / "roi_baseline.json"
 # Datos de sesión activa del bot 5m (escrito por place_45_5m.py cada ~100s)
 SESSION_5M_FILE = DATA_DIR / "session_5m.json"
+# Baseline de sesión gestionado por Telegram: rastrea el PID del bot para detectar
+# reinicios y guardar el balance CLOB en ese momento como punto de partida.
+_TG_SESSION_FILE = DATA_DIR / "tg_session_5m.json"
 
 
 def _load_roi_general() -> tuple[float, str, str]:
@@ -118,6 +121,52 @@ def _read_session_5m() -> dict | None:
         return data
     except Exception:
         return None
+
+
+def _current_bot_pid() -> int | None:
+    """Lee el PID actual del bot 5m desde place_45_5m.pid."""
+    try:
+        return int(PLACE_45_5M_PID_FILE.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+
+
+def _ensure_tg_session(clob_bal: float) -> float:
+    """Devuelve el balance CLOB al inicio de la sesión actual.
+
+    Rastrea el PID del bot: cuando detecta un PID nuevo (bot reiniciado) o no hay
+    fichero previo, guarda clob_bal como nuevo inicio de sesión. En sesiones
+    siguientes devuelve el balance guardado sin modificarlo.
+
+    Si el fichero de sesión TG ya existe y el PID coincide, no lo sobreescribe
+    aunque el balance haya cambiado (preserva el inicio original de sesión).
+
+    Retorna clob_bal si no puede determinar el inicio (sin PID, sin conexión CLOB).
+    """
+    try:
+        pid = _current_bot_pid()
+        stored: dict = {}
+        if _TG_SESSION_FILE.exists():
+            stored = json.loads(_TG_SESSION_FILE.read_text(encoding="utf-8"))
+
+        stored_pid = stored.get("pid")
+        start_bal  = float(stored.get("start_bal", 0.0))
+
+        if pid and pid == stored_pid and start_bal > 0:
+            return start_bal  # misma sesión — devolvemos inicio guardado (no sobreescribir)
+
+        # PID nuevo o sin fichero → inicializar con el balance actual
+        if clob_bal > 0:
+            _TG_SESSION_FILE.write_text(
+                json.dumps({"pid": pid, "start_bal": clob_bal, "ts": time.time()}),
+                encoding="utf-8",
+            )
+            log.info("[TG-SESSION] Nueva sesión detectada (PID %s): start_bal=$%.2f", pid, clob_bal)
+            return clob_bal
+    except Exception as _e:
+        log.debug("[TG-SESSION] error: %s", _e)
+
+    return clob_bal  # fallback sin inicio conocido → delta será 0
 
 
 # Cooldown para "Restart Telegram bot": evita bucle por updates reenviados o clics repetidos
@@ -404,9 +453,22 @@ async def build_dashboard_text_async() -> str:
     wallet = get_wallet_address()
     eoa = get_eoa_address()
     metamask_wallet = eoa if eoa else wallet
-    usdc = get_usdc_balance(metamask_wallet)
-    pol  = get_pol_balance(metamask_wallet)
-    positions = await fetch_positions(wallet)
+
+    # Paralelizar todas las fetches de red para reducir latencia del dashboard
+    def _sync_balances():
+        u = get_usdc_balance(metamask_wallet)
+        p = get_pol_balance(metamask_wallet)
+        try:
+            cb = get_clob_balance_allowance()
+        except Exception:
+            cb = (-1.0, -1.0)
+        return u, p, cb
+
+    (_sync_result, positions) = await asyncio.gather(
+        asyncio.to_thread(_sync_balances),
+        fetch_positions(wallet),
+    )
+    usdc, pol, (clob_bal, _) = _sync_result
 
     # ── Cálculos de valor ─────────────────────────────────────────────────────
     total_value = 0.0
@@ -437,9 +499,12 @@ async def build_dashboard_text_async() -> str:
                     if wallet and len(wallet) > 18 else f"`{wallet}`" if wallet else "—")
 
     usdc_str  = f"${usdc:,.2f}"              if usdc >= 0 else "—"
+    clob_str  = f"${clob_bal:,.2f}"          if clob_bal >= 0 else "—"
     pol_str   = f"{pol:.4f} POL"             if pol  >= 0 else "—"
     pos_val_s = f"${total_value:,.2f}"
-    total_s   = (f"${total_balance_usd:,.2f}" if usdc >= 0 else pos_val_s)
+    # Total real = wallet USDC + CLOB + posiciones
+    _full_total = (usdc if usdc >= 0 else 0) + (clob_bal if clob_bal >= 0 else 0) + total_value
+    total_s   = f"${_full_total:,.2f}" if (usdc >= 0 or clob_bal >= 0) else pos_val_s
 
     DIV = "━━━━━━━━━━━━━━━━━━━━━━━"
     sep = "─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─"
@@ -453,39 +518,57 @@ async def build_dashboard_text_async() -> str:
     ]
 
     # ── BALANCE ───────────────────────────────────────────────────────────────
-    lines += [
+    clob_line = f"  📈 CLOB \\(bot\\)   {_escape_md(clob_str)}" if clob_bal >= 0 else ""
+    _balance_lines = [
         DIV,
         f"{E['money']} **Balance**",
         f"  USDC\\.e        {_escape_md(usdc_str)}",
+    ]
+    if clob_line:
+        _balance_lines.append(clob_line)
+    _balance_lines += [
         f"  Posiciones     {_escape_md(pos_val_s)}  _({len(positions)} pos)_",
         f"  {E['gas']} POL \\(gas\\)  {_escape_md(pol_str)}",
         f"  {sep}",
         f"  🏦 **Total      {_escape_md(total_s)}**",
         "",
     ]
+    lines += _balance_lines
 
     # ── RENDIMIENTO ───────────────────────────────────────────────────────────
     roi_lines = []
 
-    # ROI de sesión activa: leído de data/session_5m.json (escrito por el bot cada ~100s)
+    # ROI de sesión: prioridad al fichero escrito por el bot (datos exactos); si no
+    # existe o es stale, Telegram rastrea el PID para detectar reinicios y guarda
+    # el balance CLOB en ese momento como inicio de sesión.
     _sess = _read_session_5m()
     if _sess is not None:
+        # Camino óptimo: el bot está corriendo con código nuevo y escribe session_5m.json
         _start = float(_sess.get("session_start_bal", 0))
-        _cur   = float(_sess.get("clob_bal", 0))
+        _cur   = float(_sess.get("clob_bal", 0)) if float(_sess.get("clob_bal", 0)) > 0 else clob_bal
         _gain  = float(_sess.get("gain_estimate", 0))
-        _age   = int(time.time() - float(_sess.get("ts", 0)))
-        if _start > 0 and _cur >= 0:
-            _ses_pnl = _cur - _start
-            _ses_pct = 100.0 * _ses_pnl / _start
-            _arr = "▲" if _ses_pct >= 0 else "▼"
-            _sgn = "+" if _ses_pnl >= 0 else ""
-            _age_s = f"{_age // 60}m" if _age >= 60 else f"{_age}s"
-            _gain_s = f"  \\(\\+${_gain:.2f} redeems\\)" if _gain > 0 else ""
-            roi_lines.append(
-                f"  {_arr} Esta sesión      "
-                f"*{_sgn}${_ses_pnl:.2f}*  _\\({_sgn}{_ses_pct:.1f}%\\)_{_gain_s}"
-                f"\n    _inicio: ${_start:.2f} · CLOB: ${_cur:.2f} · hace {_age_s}_"
-            )
+    elif clob_bal > 0:
+        # Fallback: el bot no escribe session_5m.json (versión anterior) pero Telegram
+        # puede rastrear el inicio de sesión via PID y balance CLOB en vivo.
+        _start = _ensure_tg_session(clob_bal)
+        _cur   = clob_bal
+        _gain  = 0.0
+    else:
+        _start = 0.0
+        _cur   = 0.0
+        _gain  = 0.0
+
+    if _start > 0 and _cur >= 0:
+        _ses_pnl = _cur - _start
+        _ses_pct = 100.0 * _ses_pnl / _start
+        _arr = "▲" if _ses_pct >= 0 else "▼"
+        _sgn = "+" if _ses_pnl >= 0 else ""
+        _gain_s = f"  \\(\\+${_gain:.2f} redeems\\)" if _gain > 0 else ""
+        roi_lines.append(
+            f"  {_arr} Esta sesión      "
+            f"*{_sgn}${_ses_pnl:.2f}*  _\\({_sgn}{_ses_pct:.1f}%\\)_{_gain_s}"
+            f"\n    _inicio: ${_start:.2f} · CLOB: ${_cur:.2f}_"
+        )
 
     if roi_24h_pct is not None:
         arr  = "▲" if roi_24h_pct >= 0 else "▼"
