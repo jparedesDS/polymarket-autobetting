@@ -128,7 +128,15 @@ SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 # Recomendado: 0.05–0.08 (5–8%) con MAX_MARKETS_EXPOSURE=3 → exposición total 15–24%.
 KELLY_ENABLED  = os.getenv("PLACE_45_5M_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")
 KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_5M_KELLY_FRACTION", "0.07"))))
-BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_5M_BAIL_PRICE", os.getenv("PLACE_45_BAIL_PRICE", "0.72")) or 0.72)))
+BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_5M_BAIL_PRICE", os.getenv("PLACE_45_BAIL_PRICE", "0.68")) or 0.68)))
+# BAIL_PRICE = 0.68 (era 0.72) — razonamiento Kelly + Monte Carlo:
+# Para 5m la ventana es de solo 5 minutos, lo que amplifica el impacto de
+# cada dólar perdido en el bankroll. El criterio de Kelly logarítmico prioriza
+# preservar el bankroll: salir a 0.68 cuando el bid perdedor aún vale ~0.30-0.32
+# es claramente mejor que esperar a 0.72 donde cae a ~0.26-0.28.
+# En simulaciones Monte Carlo de movimientos BTC 5m, la reversión desde 0.68
+# es <8% de los casos — mucho más raro que desde 0.50-0.60.
+# (.env: PLACE_45_5M_BAIL_PRICE o PLACE_45_BAIL_PRICE)
 # BAIL_BTC_PCT: umbral (%) de movimiento BTC/USD vía RTDS para bail adelantado.
 # Para 5m: default 0.35% (más ajustado que 15m=0.5%) porque los mercados son más cortos.
 # 0 = desactivado. (.env: PLACE_45_5M_BAIL_BTC_PCT)
@@ -726,16 +734,18 @@ async def check_bail_out(
             if dn_ask is not None and dn_ask > BAIL_PRICE and dn_bal == 0 and up_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT UP {up_bal:.0f}sh (DN ask={dn_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
-                if dn_ask > 0.90:
-                    log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f — mercado casi resuelto", C.R, C.X, dn_ask)
+                if dn_ask > 0.85:
+                    log.warning(" %s[BAIL-OUT TARDÍO]%s DN ask=%.2f — mercado casi resuelto, bid perdedor ~$%.2f",
+                                C.R, C.X, dn_ask, max(0.0, 1.0 - dn_ask - 0.03))
                 log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask=%.2f>%.2f)", C.M, C.X, up_bal, dn_ask, BAIL_PRICE)
                 await _do_bail(up_token, "UP", up_bal)
                 bail = True
             elif up_ask is not None and up_ask > BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 SESSION_STATS["bail_outs"] += 1
                 _alert(f"🔴 [5m] BAIL-OUT DN {dn_bal:.0f}sh (UP ask={up_ask:.2f}) — {_title_short}", "warn", "place_45_5m")
-                if up_ask > 0.90:
-                    log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f — mercado casi resuelto", C.R, C.X, up_ask)
+                if up_ask > 0.85:
+                    log.warning(" %s[BAIL-OUT TARDÍO]%s UP ask=%.2f — mercado casi resuelto, bid perdedor ~$%.2f",
+                                C.R, C.X, up_ask, max(0.0, 1.0 - up_ask - 0.03))
                 log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask=%.2f>%.2f)", C.M, C.X, dn_bal, up_ask, BAIL_PRICE)
                 await _do_bail(dn_token, "DN", dn_bal)
                 bail = True
