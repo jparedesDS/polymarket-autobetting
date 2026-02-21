@@ -121,7 +121,7 @@ MARKET_INTERVAL = 300  # 5 min
 SLUG_PREFIX = "btc-updown-5m"
 TOTAL_BUDGET = 50
 RESERVE_PCT = 0.20
-MAX_MARKETS_EXPOSURE = 3  # más mercados simultáneos (resuelven en 5 min)
+MAX_MARKETS_EXPOSURE = max(1, int(os.getenv("PLACE_45_5M_MAX_MARKETS", "3") or 3))  # mercados simultáneos (resuelven en 5 min)
 PCT_UP = 0.50
 PCT_DOWN = 0.50
 PRICE = 0.45
@@ -1618,18 +1618,44 @@ async def run():
             # --- Depth check: liquidez asimétrica → riesgo ejecución no-atómica ---
             up_depth = _ask_depth_at(ws_feed, mkt["up_token"], PRICE)
             dn_depth = _ask_depth_at(ws_feed, mkt["dn_token"], PRICE)
+            _one_sided_thr = max(SHARES_UP, SHARES_DOWN) * 0.3
             if up_depth >= 0 and dn_depth >= 0:
                 log.info(" Book depth @≤%.2f: UP=%.1f DN=%.1f shares (need %d)",
                          PRICE, up_depth, dn_depth, SHARES_UP)
-                ONE_SIDED_THRESHOLD = max(SHARES_UP, SHARES_DOWN) * 0.3  # era 0.5 — más permisivo
-                if (up_depth >= ONE_SIDED_THRESHOLD and dn_depth < 1.0) or \
-                   (dn_depth >= ONE_SIDED_THRESHOLD and up_depth < 1.0):
-                    log.warning(" %sDepth asimétrica — un lado llenaría inmediatamente, "
-                                "el otro sin liquidez. Saltando ciclo para evitar posición one-sided.%s",
+                if (up_depth >= _one_sided_thr and dn_depth < 1.0) or \
+                   (dn_depth >= _one_sided_thr and up_depth < 1.0):
+                    log.warning(" %sDepth asimétrica (WS) — un lado sin liquidez. Saltando.%s",
                                 C.Y, C.X)
                     continue
             else:
-                log.debug(" WS book sin datos — omitiendo depth check (órdenes maker normales)")
+                # REST fallback: WS sin datos → consultar book via API para detectar asimetría.
+                # Previene one-sided fills en mercados con liquidez desequilibrada.
+                try:
+                    _up_bk, _dn_bk = await asyncio.gather(
+                        asyncio.to_thread(client.get_order_book, mkt["up_token"]),
+                        asyncio.to_thread(client.get_order_book, mkt["dn_token"]),
+                    )
+                    def _rest_depth_at(book_r, max_p: float) -> float:
+                        try:
+                            asks = getattr(book_r, "asks", None) or []
+                            return sum(
+                                float(getattr(a, "size", 0) or 0)
+                                for a in asks
+                                if float(getattr(a, "price", 99) or 99) <= max_p
+                            )
+                        except Exception:
+                            return 0.0
+                    up_depth_r = _rest_depth_at(_up_bk, PRICE)
+                    dn_depth_r = _rest_depth_at(_dn_bk, PRICE)
+                    log.debug(" REST depth @≤%.2f: UP=%.1f DN=%.1f shares (WS fallback)",
+                              PRICE, up_depth_r, dn_depth_r)
+                    if (up_depth_r >= _one_sided_thr and dn_depth_r < 1.0) or \
+                       (dn_depth_r >= _one_sided_thr and up_depth_r < 1.0):
+                        log.warning(" %sDepth asimétrica (REST) — un lado sin liquidez. Saltando.%s",
+                                    C.Y, C.X)
+                        continue
+                except Exception as _de:
+                    log.debug(" REST depth fallback falló: %s — entrando sin check", _de)
 
             # --- Colocar UP y DOWN en PARALELO (reduce riesgo ejecución no-atómica) ---
             up_id, dn_id = await asyncio.gather(
