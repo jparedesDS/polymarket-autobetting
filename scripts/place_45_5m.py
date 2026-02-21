@@ -1022,83 +1022,137 @@ def _position_value_usd(p: dict) -> float:
     return size * avg
 
 
+def _sect(label: str = "") -> None:
+    """Imprime un separador de sección dentro de la caja."""
+    if label:
+        fill = "─── " + label + " " + "─" * max(0, _BOX_W - len(label) - 5)
+    else:
+        fill = "─" * _BOX_W
+    log.info("%s├%s┤%s", C.B, fill, C.X)
+
+
 def _log_session_summary(wallet_address: str = "", positions: list | None = None,
                           loop_count: int = 0, next_redeem_s: float = 0):
     global _last_summary_error_count
-    positions = positions or []
-    merged   = _merge_positions(positions)
-    n_mkts   = len(merged)
-    usdc     = get_usdc_balance(wallet_address) if wallet_address else -1
-    pos_val  = sum(m["value"] for m in merged)
-    total    = (usdc + pos_val) if usdc >= 0 else pos_val
+    from datetime import datetime, timezone, timedelta
+    positions  = positions or []
+    merged     = _merge_positions(positions)
+    n_mkts     = len(merged)
+    usdc       = get_usdc_balance(wallet_address) if wallet_address else -1
+    pos_val    = sum(m["value"] for m in merged)
+    total      = (usdc + pos_val) if usdc >= 0 else pos_val
 
+    _roi            = None
+    _baseline_total = None
     try:
-        from src.bot.balance_log import update_bot_balance, get_roi
+        from src.bot.balance_log import update_bot_balance, get_roi, get_bot_balance
         update_bot_balance("place_45_5m", usdc if usdc >= 0 else None, total, len(positions))
         _roi = get_roi(total)
+        _bb  = get_bot_balance("place_45_5m")
+        if _bb and _bb.get("baseline_total"):
+            _baseline_total = float(_bb["baseline_total"])
     except Exception:
-        _roi = None
+        pass
 
-    top_fill = "─── SESSION SUMMARY [5m] " + "─" * (_BOX_W - 25)
+    now_dt  = datetime.now(timezone(timedelta(hours=1)))
+    ts_str  = now_dt.strftime("%d %b %Y · %H:%M")
+    top_fill = f"─── SESSION SUMMARY [5m] · {ts_str} " + "─" * max(0, _BOX_W - 27 - len(ts_str))
+
     log.info("")
     log.info("%s┌%s┐%s", C.B, top_fill, C.X)
 
-    # Línea 1: balances
-    usdc_str = f"${usdc:.2f}" if usdc >= 0 else "—"
-    pos_str  = f"${pos_val:.2f}"
-    _bl(f" {C.Y}USDC.e {usdc_str:<9}{C.X}Pos: {n_mkts} ({C.Y}{pos_str}{C.X})  Total: {C.Y}${total:.2f}{C.X}")
+    # ── BALANCE ─────────────────────────────────────────────────────────────
+    _sect("Balance")
+    usdc_str  = f"${usdc:,.2f}"  if usdc >= 0 else "—"
+    total_str = f"${total:,.2f}" if usdc >= 0 else f"~${total:,.2f}"
+    _bl(f"   {'USDC.e':<16} {C.Y}{usdc_str}{C.X}")
+    _bl(f"   {'Posiciones':<16} {C.Y}${pos_val:,.2f}{C.X}  ({n_mkts} mercados)")
+    _bl(f"   {'─' * (_BOX_W - 4)}")
+    _bl(f"   {'Total':<16} {C.Y}{total_str}{C.X}")
 
-    # Línea 2: stats órdenes/redeems
-    o_ok   = SESSION_STATS["orders_placed"]
-    o_err  = SESSION_STATS["orders_failed"]
-    bails  = SESSION_STATS.get("bail_outs", 0)
-    r_ok   = SESSION_STATS.get("redemptions", 0)
-    r_err  = SESSION_STATS.get("redeem_failed", 0)
-    o_col  = C.G if o_err == 0 else C.Y
-    r_col  = C.C if r_err == 0 else C.Y
-    _bl(f" Buy: {o_col}{o_ok} ok {o_err} err{C.X}  Bail: {bails}  Redeem: {r_col}{r_ok} ok {r_err} err{C.X}")
+    # ── RENDIMIENTO / ROI ───────────────────────────────────────────────────
+    gain_est  = SESSION_STATS.get("total_gain_estimate", 0.0)
+    cost_est  = SESSION_STATS.get("total_cost_estimate", 0.0)
+    has_perf  = _roi or (_baseline_total is not None) or gain_est > 0
+    if has_perf:
+        _sect("Rendimiento")
+        if gain_est > 0 or cost_est > 0:
+            ses_col  = C.G if gain_est >= 0 else C.R
+            ses_sign = "+" if gain_est >= 0 else ""
+            _bl(f"   {'Est. sesión':<16} {ses_col}{ses_sign}${gain_est:.2f}{C.X}")
+        if _baseline_total is not None and _baseline_total > 0 and total > 0:
+            ses_pnl = total - _baseline_total
+            ses_pct = 100.0 * ses_pnl / _baseline_total
+            col  = C.G if ses_pnl >= 0 else C.R
+            sign = "+" if ses_pnl >= 0 else ""
+            arr  = "▲" if ses_pnl >= 0 else "▼"
+            _bl(f"   {arr} {'Desde inicio':<14} {col}{sign}${ses_pnl:.2f}  ({sign}{ses_pct:.1f}%){C.X}")
+        if _roi:
+            pnl_col = C.G if _roi["pnl"] >= 0 else C.R
+            sign    = "+" if _roi["pnl"] >= 0 else ""
+            arr     = "▲" if _roi["pnl"] >= 0 else "▼"
+            _bl(f"   {arr} {'Desde ' + _roi['start_date']:<14} {pnl_col}{sign}${_roi['pnl']:.2f}  ({sign}{_roi['roi_pct']:.1f}%){C.X}")
 
-    # Línea 3: fill stats (para calibrar modelo Kelly)
-    entered  = SESSION_STATS.get("markets_entered", 0)
-    both     = SESSION_STATS.get("pairs_both_filled", 0)
-    one      = SESSION_STATS.get("pairs_one_filled", 0)
-    fill_pct = f"{both/entered*100:.0f}%" if entered > 0 else "—"
-    fill_col = C.G if both > one else (C.Y if both > 0 else C.R)
-    _bl(
-        f" Mercados entrados: {entered}  "
-        f"Par completo: {fill_col}{both}{C.X}  "
-        f"Single-leg: {one}  "
-        f"Fill rate: {fill_col}{fill_pct}{C.X}"
-    )
+    # ── ACTIVIDAD ───────────────────────────────────────────────────────────
+    _sect("Actividad")
+    o_ok      = SESSION_STATS["orders_placed"]
+    o_err     = SESSION_STATS["orders_failed"]
+    bails     = SESSION_STATS.get("bail_outs", 0)
+    r_ok      = SESSION_STATS.get("redemptions", 0)
+    r_err     = SESSION_STATS.get("redeem_failed", 0)
+    o_col     = C.G if o_err == 0 else C.Y
+    r_col     = C.C if r_err == 0 else C.Y
+    bail_col  = C.G if bails == 0 else (C.Y if bails < 3 else C.R)
+    gain_s    = f"{'+' if gain_est >= 0 else ''}${gain_est:.2f}"
+    gain_col  = C.G if gain_est > 0 else (C.X if gain_est == 0 else C.R)
+    _bl(f"   Órdenes   {o_col}{o_ok:>3} ok  {o_err} err{C.X}   Bail-outs: {bail_col}{bails}{C.X}")
+    _bl(f"   Redeems   {r_col}{r_ok:>3} ok  {r_err} err{C.X}   Ganancia:  {gain_col}{gain_s}{C.X}")
 
-    # Línea 4: ciclo
-    _bl(f" Ciclo #{loop_count}  |  Next redeem: {next_redeem_s:.0f}s")
+    # ── FILL RATE ───────────────────────────────────────────────────────────
+    n_entered  = SESSION_STATS.get("markets_entered", 0)
+    n_both     = SESSION_STATS.get("pairs_both_filled", 0)
+    n_one      = SESSION_STATS.get("pairs_one_filled", 0)
+    n_resolved = n_both + n_one + bails
+    fill_real  = n_both / n_resolved if n_resolved > 0 else None
+    fill_model = float(os.getenv("PLACE_45_5M_P_BOTH_FILL_MODEL", "0.75"))
+    if n_entered > 0:
+        _sect("Fill Rate")
+        _bl(f"   Entrados: {n_entered}   {C.G}✓ Ambos: {n_both}{C.X}   {C.Y}½ Single: {n_one}{C.X}   {C.R}✗ Bail: {bails}{C.X}")
+        if fill_real is not None:
+            fill_col = (C.G if fill_real >= fill_model * 0.85
+                        else C.Y if fill_real >= fill_model * 0.60
+                        else C.R)
+            delta   = fill_real - fill_model
+            delta_s = f"{'+' if delta >= 0 else ''}{delta:.1%}"
+            _bl(f"   Fill real: {fill_col}{fill_real:.1%}{C.X}   Modelo: {fill_model:.0%}   Δ{delta_s}")
+        else:
+            _bl(f"   Fill real: —   (sin mercados cerrados aún)")
+        log.debug("[FILL_SUMMARY] entered=%d both=%d one=%d bail=%d fill_real=%s",
+                  n_entered, n_both, n_one, bails,
+                  f"{fill_real:.3f}" if fill_real is not None else "N/A")
 
-    # Errores NUEVOS desde el último summary
-    all_errors = SESSION_STATS.get("errors", [])
-    new_errors = all_errors[_last_summary_error_count:]
+    # ── POSICIONES ABIERTAS ─────────────────────────────────────────────────
+    if merged:
+        _sect("Posiciones abiertas")
+        _bl(f"   {C.B}{'Mercado':<18}  {'Shares':>6}  {'Valor':>8}{C.X}")
+        _bl(f"   {'─' * 18}  {'─' * 6}  {'─' * 8}")
+        for m in merged[:8]:
+            slot = _short_market_title(m["title"])
+            _bl(f"   {C.Y}{slot:<18}{C.X}  {m['shares']:>6.0f}  ${m['value']:>7.2f}")
+
+    # ── ERRORES NUEVOS ──────────────────────────────────────────────────────
+    all_errors  = SESSION_STATS.get("errors", [])
+    new_errors  = all_errors[_last_summary_error_count:]
     _last_summary_error_count = len(all_errors)
     if new_errors:
+        _sect("Errores recientes")
         for err in new_errors[-3:]:
-            msg = (err.get("error") or err.get("hint") or err.get("side") or "?")[:60]
-            _bl(f"  {C.Y}! {msg}{C.X}")
+            msg = (err.get("error") or err.get("hint") or err.get("side") or "?")[:_BOX_W - 6]
+            _bl(f"  {C.R}⚠ {msg}{C.X}")
 
-    # Posiciones agrupadas
-    if merged:
-        _bl(f" {C.B}{'Mercado':<22}  {'Shares':>6}  {'Valor':>8}{C.X}")
-        log.info("%s│%s│%s", C.B, _box_line(f" {'─'*22}  {'─'*6}  {'─'*8}"), C.B + C.X)
-        for m in merged[:6]:
-            slot = _short_market_title(m["title"])
-            _bl(f"   {C.Y}{slot:<22}{C.X}  {m['shares']:>6.0f}  ${m['value']:>7.2f}")
-
-    # ROI global
-    if _roi:
-        pnl_col = C.G if _roi["pnl"] >= 0 else C.R
-        sign    = "+" if _roi["pnl"] >= 0 else ""
-        _bl(f" ROI desde {_roi['start_date']}  base ${_roi['start_balance']:.0f}"
-            f"  PnL {pnl_col}{sign}${_roi['pnl']:.2f}{C.X}"
-            f"  ({pnl_col}{sign}{_roi['roi_pct']:.2f}%{C.X})")
-
+    # ── PIE ─────────────────────────────────────────────────────────────────
+    _sect()
+    _bl(f"   Ciclo #{loop_count}   ·   Next redeem: {next_redeem_s:.0f}s   ·   {ts_str}")
     log.info("%s└%s┘%s", C.B, "─" * _BOX_W, C.X)
 
 

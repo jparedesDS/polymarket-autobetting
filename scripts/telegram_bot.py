@@ -70,10 +70,25 @@ PAUSE_PLACE_45_5M_FILE = DATA_DIR / "pause_place_45_5m.txt"
 PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
 # ROI 24h baseline (resets daily at 00:00 Madrid)
 ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
-# ROI general baseline: $260 since 20/02/2026
-ROI_GENERAL_BASELINE_USD = 260.0
-ROI_GENERAL_DATE = "2026-02-20"
-ROI_GENERAL_DATE_LABEL = "20/02/2026"
+# ROI general baseline: leído de data/roi_baseline.json (editable manualmente)
+_ROI_GENERAL_FILE = Path(PROJECT_ROOT) / "data" / "roi_baseline.json"
+
+
+def _load_roi_general() -> tuple[float, str, str]:
+    """Lee start_balance y start_date de data/roi_baseline.json."""
+    try:
+        import json as _json
+        with open(_ROI_GENERAL_FILE, "r", encoding="utf-8") as _f:
+            _d = _json.load(_f)
+        _bal  = float(_d.get("start_balance", 0))
+        _date = str(_d.get("start_date", ""))
+        _label = _date[8:10] + "/" + _date[5:7] + "/" + _date[:4] if len(_date) == 10 else _date
+        return (_bal, _date, _label)
+    except Exception:
+        return (260.0, "2026-02-20", "20/02/2026")
+
+
+ROI_GENERAL_BASELINE_USD, ROI_GENERAL_DATE, ROI_GENERAL_DATE_LABEL = _load_roi_general()
 # Cooldown para "Restart Telegram bot": evita bucle por updates reenviados o clics repetidos
 TELEGRAM_RESTART_COOLDOWN_FILE = DATA_DIR / "telegram_restart_cooldown.txt"
 TELEGRAM_RESTART_COOLDOWN_SECONDS = 45
