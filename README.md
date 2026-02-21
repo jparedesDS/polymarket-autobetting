@@ -90,6 +90,12 @@ Variables obligatorias: `POLYMARKET_PRIVATE_KEY`, `POLYMARKET_BUILDER_API_KEY`, 
 
 **Utilidades:** `python scripts/tools/verify_polymarket.py`, `python scripts/tools/report_ganancias.py`, `python scripts/tools/ver_ganancias.py`.
 
+**Kelly / Monte Carlo y datasets:**  
+`python scripts/tools/backtest_kelly.py --days 30 --sims 10000` ·  
+`python scripts/tools/download_dataset.py --days 60 --interval 5m` ·  
+`python scripts/tools/analyse_dataset.py data/dataset_5m_60d.csv` ·  
+`python scripts/tools/parse_5m_log_fill.py --since 16` (fill real desde log 5m).
+
 ---
 
 ## 📁 Estructura del proyecto

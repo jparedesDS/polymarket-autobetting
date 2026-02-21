@@ -1622,7 +1622,7 @@ async def button(update, context):
         days, label = days_map[data]
         kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.15")
         bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.68")
-        backtest_script = os.path.join(PROJECT_ROOT, "scripts", "backtest_kelly.py")
+        backtest_script = os.path.join(PROJECT_ROOT, "scripts", "tools", "backtest_kelly.py")
         if not os.path.isfile(backtest_script):
             await query.edit_message_text(
                 text=f"{E['warn']} **Calibración**\n\nEl script `backtest_kelly.py` no está en esta instalación.\nAñádelo en `scripts/` o `scripts/tools/` para usar esta función.",

@@ -29,6 +29,10 @@ poly-autobetting/
 │   │   ├── approve_allowance.py
 │   │   ├── study_trader.py
 │   │   └── ver_ganancias.py
+│   │   ├── backtest_kelly.py   # Monte Carlo / Kelly
+│   │   ├── parse_5m_log_fill.py
+│   │   ├── download_dataset.py
+│   │   └── analyse_dataset.py
 │   ├── run/                # Lanzadores (run_all, run_bot_loop, loops por bot)
 │   │   ├── run_all.py
 │   │   ├── run_bot_loop.py
@@ -51,6 +55,10 @@ poly-autobetting/
 - **Ver ganancias:** `python scripts/tools/ver_ganancias.py`
 - **Lanzar todos los bots:** `python scripts/run_all.py` o `python scripts/run/run_all.py`
 - **Un bot con reinicio:** `python scripts/run/run_bot_loop.py place_45`
+- **Kelly / Monte Carlo:** `python scripts/tools/backtest_kelly.py --days 30 --sims 10000`
+- **Dataset (descargar):** `python scripts/tools/download_dataset.py --days 60 --interval 5m`
+- **Analizar dataset:** `python scripts/tools/analyse_dataset.py data/dataset_5m_60d.csv`
+- **Fill real desde log 5m:** `python scripts/tools/parse_5m_log_fill.py --since 16`
 
 Los bots (`place_45.py`, `copy_trader.py`, `telegram_bot.py`) se colocan en `scripts/bots/`; los launchers en `scripts/run/` los ejecutan desde ahí.
 
