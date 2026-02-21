@@ -216,8 +216,17 @@ async def fetch_positions(wallet: str) -> list:
         return []
 
 
-async def get_collateral_balance_allowance(client) -> tuple[float, float]:
-    """Saldo y allowance USDC en el CLOB. Async para no bloquear el event loop."""
+_clob_bal_cache: tuple[float, float] = (-1.0, -1.0)
+_clob_bal_cache_ts: float = 0.0
+_CLOB_BAL_CACHE_TTL = 8.0  # segundos entre llamadas reales al CLOB
+
+
+async def get_collateral_balance_allowance(client, force: bool = False) -> tuple[float, float]:
+    """Saldo y allowance USDC en el CLOB. TTL=8s para no saturar la API."""
+    global _clob_bal_cache, _clob_bal_cache_ts
+    now_mono = time.monotonic()
+    if not force and (now_mono - _clob_bal_cache_ts) < _CLOB_BAL_CACHE_TTL:
+        return _clob_bal_cache
     def _sync():
         from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
         bal = client.get_balance_allowance(
@@ -227,7 +236,10 @@ async def get_collateral_balance_allowance(client) -> tuple[float, float]:
         a = int(bal.get("allowance", "0")) / 1e6
         return (b, a)
     try:
-        return await asyncio.to_thread(_sync)
+        result = await asyncio.to_thread(_sync)
+        _clob_bal_cache = result
+        _clob_bal_cache_ts = now_mono
+        return result
     except Exception:
         return (-1.0, -1.0)
 
@@ -294,7 +306,10 @@ async def get_market_info(slug: str) -> dict:
         data = r.json()
         if not data:
             raise ValueError(f"No event found for slug: {slug}")
-        m = data[0]["markets"][0]
+        markets = data[0].get("markets") or []
+        if not markets:
+            raise ValueError(f"No markets in event for slug: {slug}")
+        m = markets[0]
         tokens = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
         return {
             "up_token": tokens[0],
@@ -1265,7 +1280,7 @@ async def run():
                 _pk = _get_private_key()
                 _ok = await ensure_allowances(_pk, log)
                 if _ok:
-                    clob_bal, clob_allow = await get_collateral_balance_allowance(client)
+                    clob_bal, clob_allow = await get_collateral_balance_allowance(client, force=True)
                     log.info("%s[AUTO-APPROVE] ✓ Allowance ahora $%.2f — listo para operar%s", C.G, clob_allow, C.X)
                 else:
                     log.error("%s[AUTO-APPROVE] ✗ Fallo — verifica POL gas y conexión Polygon%s", C.R, C.X)
@@ -1301,9 +1316,10 @@ async def run():
     placed_markets = set()
     past_markets = {}
     loop_count = 0
+    _btc_task: asyncio.Task | None = None
 
     # Iniciar feed BTC en background (no bloquea si RTDS no conecta)
-    asyncio.create_task(btc_feed.start())
+    _btc_task = asyncio.create_task(btc_feed.start())
 
     # -----------------------------------------------------------------------
     # market_resolved callback: marca el mercado como cerrado y encola redeem
@@ -1370,6 +1386,13 @@ async def run():
             continue
         now = int(time.time())
         now_f = time.time()
+
+        # Limpiar diccionarios al inicio del ciclo con el `now` fresco
+        _cutoff_now = now - 7200
+        past_markets = {ts: v for ts, v in past_markets.items() if ts > _cutoff_now}
+        placed_markets = {ts for ts in placed_markets if ts > _cutoff_now}
+        last_ws_prices = {ts: v for ts, v in last_ws_prices.items() if ts > _cutoff_now}
+
         timestamps = next_market_timestamps(now)
 
         for ts in timestamps:
@@ -1503,7 +1526,11 @@ async def run():
                 log.info(" [BTC-FEED] Precio apertura BTC: $%.2f (umbral bail: %.1f%%)",
                          _btc_open, BAIL_BTC_PCT)
 
-        await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
+        try:
+            await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
+        except Exception as _bail_err:
+            log.debug("[check_bail_out] error: %s", _bail_err)
+            _stat_error({"type": "check_bail_out", "error": str(_bail_err)[:150]})
 
         if redeem_r_requested:
             redeem_r_requested = False
@@ -1591,8 +1618,6 @@ async def run():
         _dashboard.refresh()   # actualiza el dashboard al final de cada ciclo
         await asyncio.sleep(LOOP_INTERVAL_SECONDS)
 
-        past_markets = {ts: v for ts, v in past_markets.items() if ts > now - 7200}
-        placed_markets = {ts for ts in placed_markets if ts > now - 900}
 
 
 if __name__ == "__main__":
