@@ -128,7 +128,7 @@ Fracción óptima vía **Monte Carlo bootstrap** sobre mercados BTC históricos 
 | P95 drawdown @ 13% | 15.1% |
 | Exposición (2 mercados máx) | 26% del bankroll |
 
-**5m:** Kelly recomendado 7%, exposición máx (3 mercados) 21%. → [docs/KELLY_CALIBRACION.md](docs/KELLY_CALIBRACION.md)
+**5m:** Kelly recomendado 7–10%, fill modelo por defecto 78% (`PLACE_45_5M_P_BOTH_FILL_MODEL=0.78`), exposición máx (4 mercados) 40%. → [docs/KELLY_CALIBRACION.md](docs/KELLY_CALIBRACION.md), [docs/CALIBRACION_5M.md](docs/CALIBRACION_5M.md)
 
 ---
 
@@ -142,7 +142,7 @@ Tres señales (comprobadas cada ciclo):
 | **BAIL-OUT** | CLOB best_bid_ask | Ask ganador ≥ 0.68 (5m) / 0.72 (15m), otra leg = 0 → Sell |
 | **market_resolved** | CLOB WebSocket | Mercado cerrado → redeem inmediato |
 
-Configuración en `.env`: `PLACE_45_5M_BAIL_PRICE`, `PLACE_45_BAIL_PRICE`, `PLACE_45_5M_BAIL_BTC_PCT`, etc. → [docs/CALIBRACION_5M.md](docs/CALIBRACION_5M.md)
+Los bails son **esperados** (solo una leg llenada + precio en contra); limitan la pérdida (~-33% con taker fee). Configuración: `PLACE_45_5M_BAIL_PRICE=0.68`, `PLACE_45_5M_BAIL_BTC_PCT=0.35`, etc. → [docs/CALIBRACION_5M.md](docs/CALIBRACION_5M.md)
 
 ---
 
@@ -196,7 +196,9 @@ python scripts/backtest_kelly.py --days 30 --sims 10000 --kelly 0.13 --bail-pric
 python scripts/backtest_kelly.py --interval 5m --days 60 --fill-both 0.74 --bail-price 0.68 --sims 10000
 ```
 
-Auxiliares: `verify_polymarket.py`, `report_ganancias.py`.
+**Fill real desde logs (5m):** para recalibrar el modelo con datos de hoy: `python scripts/parse_5m_log_fill.py --since 16` (usa `logs/bot_5m_YYYYMMDD.log`). Sugiere `PLACE_45_5M_P_BOTH_FILL_MODEL` y comando de backtest.
+
+Tests: `pytest tests/ -v`. Auxiliares: `verify_polymarket.py`, `report_ganancias.py`.
 
 ---
 
@@ -210,7 +212,7 @@ Auxiliares: `verify_polymarket.py`, `report_ganancias.py`.
 | **Redeem all** | Forzar redeem de todas las posiciones |
 | **⚙️ Calibration** | Fill stats, Backtest 30d/14d/7d |
 
-Con `TELEGRAM_ALLOWED_CHAT_IDS`: alertas push de errores y ganancias (redeem +$X, sesión +Y%). → [docs/TELEGRAM_BOT.md](docs/TELEGRAM_BOT.md)
+**Alertas push (ganancias, errores, bails):** necesitas (1) `TELEGRAM_ALLOWED_CHAT_IDS=tu_chat_id` en `.env` y (2) tener `telegram_bot.py` en ejecución. El bot lee `data/bot_alerts.jsonl` cada 15 s y envía a esos chats. **Obtener chat_id:** envía `/start` al bot → el bot te responde con la línea para `.env`. Requiere `python-telegram-bot[job-queue]` (incluido en `requirements.txt`). → [docs/TELEGRAM_BOT.md](docs/TELEGRAM_BOT.md)
 
 ---
 
@@ -240,13 +242,16 @@ Regla: usar **Kelly safe**, nunca Kelly growth. → [docs/KELLY_CALIBRACION.md](
 
 ```
 poly-autobetting/
-├── scripts/          # place_45, place_45_5m, copy_trader, telegram_bot, backtest_kelly, redeem_*, etc.
+├── scripts/          # place_45, place_45_5m, copy_trader, telegram_bot, backtest_kelly,
+│                     # redeem_*, parse_5m_log_fill (fill real desde logs), verify_polymarket, report_ganancias
 ├── src/bot/          # ws_book_feed, ws_btc_price_feed, dashboard, colores
-├── docs/              # KELLY_CALIBRACION, CALIBRACION_5M, APIS_Y_FEEDS, REDEEM_RELAYER, TELEGRAM_BOT, ...
-├── data/              # session_5m.json, tg_session_5m.json, bot_alerts.jsonl
-├── logs/              # Logs diarios
+├── src/utils/        # alerts (push_alert → bot_alerts.jsonl)
+├── docs/             # KELLY_CALIBRACION, CALIBRACION_5M, APIS_Y_FEEDS, REDEEM_RELAYER, TELEGRAM_BOT, ...
+├── data/             # session_5m.json, tg_session_5m.json, bot_alerts.jsonl (alertas para Telegram)
+├── logs/             # bot_5m_YYYYMMDD.log, telegram_bot.log
+├── tests/            # test_smoke (fee_rate, bail path, etc.)
 ├── .env.example
-└── requirements.txt
+└── requirements.txt  # python-telegram-bot[job-queue] para alertas push
 ```
 
 ---
@@ -291,12 +296,17 @@ PLACE_45_5M_BAIL_PRICE=0.68
 PLACE_45_5M_BAIL_BTC_PCT=0.35
 PLACE_45_BAIL_BTC_PCT=0.5
 
+# Fill modelo 5m (default 0.78; recalibrar con parse_5m_log_fill.py --since 16)
+PLACE_45_5M_P_BOTH_FILL_MODEL=0.78
+
 # Relayer / on-chain
 RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS=3
+PLACE_45_5M_MAX_REDEEMS_PER_RUN=5
+PLACE_45_5M_RELAYER_DELAY_BETWEEN_REDEEMS=3
 PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN=1
 PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS=43200
 
-# Telegram alertas
+# Telegram alertas (obtener chat_id: /start al bot → te lo devuelve)
 TELEGRAM_ALLOWED_CHAT_IDS=123456789
 ```
 
