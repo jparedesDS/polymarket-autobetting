@@ -265,6 +265,30 @@ _clob_bal_cache: tuple[float, float] = (-1.0, -1.0)
 _clob_bal_cache_ts: float = 0.0
 _CLOB_BAL_CACHE_TTL = 8.0  # segundos entre llamadas reales al CLOB
 
+# Caché de get_orders(): la lista de órdenes vivas no cambia en <3s; con 15 mercados
+# en cola y ciclo 0.25s podría llamarse 60×/s sin caché → ahora máx 1 llamada real/3s.
+_live_orders_cache: list = []
+_live_orders_cache_ts: float = 0.0
+_LIVE_ORDERS_TTL = 3.0
+
+# Caché de check_token_balance(): 2× por mercado activo cada 0.25s = hasta 32 llamadas/s
+# con 4 mercados. TTL 6s reduce a ≤2 llamadas reales/6s por token. Se invalida en
+# force=True para forzar refresco después de colocar órdenes.
+_token_bal_cache: dict[str, tuple[float, float]] = {}  # token_id → (balance, ts_monotonic)
+_TOKEN_BAL_TTL = 6.0
+
+
+async def _get_live_orders(client, force: bool = False) -> list:
+    """get_orders() con TTL cache de 3s. Evita llamadas repetidas en el loop de escaneo."""
+    global _live_orders_cache, _live_orders_cache_ts
+    now_m = time.monotonic()
+    if not force and (now_m - _live_orders_cache_ts) < _LIVE_ORDERS_TTL:
+        return _live_orders_cache
+    res = await asyncio.to_thread(client.get_orders)
+    _live_orders_cache = list(res) if res is not None else []
+    _live_orders_cache_ts = now_m
+    return _live_orders_cache
+
 
 async def get_collateral_balance_allowance(client, force: bool = False) -> tuple[float, float]:
     """Saldo y allowance USDC en el CLOB. TTL=8s para no saturar la API."""
@@ -933,8 +957,19 @@ async def redeem_market(
         return False, err_code, None
 
 
-async def check_token_balance(client, token_id: str) -> float:
-    """Check CTF token balance via CLOB API (returns shares). Async para no bloquear el event loop."""
+async def check_token_balance(client, token_id: str, force: bool = False) -> float:
+    """Check CTF token balance via CLOB API (returns shares).
+
+    Incluye TTL cache de 6s para reducir llamadas repetidas en check_bail_out
+    (2× por mercado activo cada 0.25s → hasta 32 calls/s sin caché, ≤2/6s con caché).
+    Usa force=True para invalidar el caché (ej. justo después de colocar órdenes).
+    """
+    global _token_bal_cache
+    now_m = time.monotonic()
+    if not force:
+        cached = _token_bal_cache.get(token_id)
+        if cached is not None and (now_m - cached[1]) < _TOKEN_BAL_TTL:
+            return cached[0]
     def _sync():
         from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
         bal = client.get_balance_allowance(
@@ -942,7 +977,9 @@ async def check_token_balance(client, token_id: str) -> float:
         )
         return int(bal.get("balance", "0")) / 1e6
     try:
-        return await asyncio.to_thread(_sync)
+        result = await asyncio.to_thread(_sync)
+        _token_bal_cache[token_id] = (result, now_m)
+        return result
     except Exception:
         return 0.0
 
@@ -1579,11 +1616,16 @@ async def run():
 
             secs_until = ts - now
 
-            # Suscribir WS antes de los checks para recibir precios
+            # Pre-suscripción WS: para mercados que aún no abren, suscribir tokens
+            # ahora para que el servidor envíe snapshots y el depth check pase sin
+            # REST fallback cuando el mercado abra. Sólo WS, ningún check de API.
             if not ws_feed.is_connected:
                 await ws_feed.start([mkt["up_token"], mkt["dn_token"]])
             else:
                 await ws_feed.subscribe([mkt["up_token"], mkt["dn_token"]])
+            if secs_until > 120:
+                log.debug(" Pre-subscribed WS for %s (opens in %ds)", slug, secs_until)
+                continue  # mercado futuro: solo WS, sin balance/order checks
 
             # Paralelizar balance UP+DN (ahorra ~300-500ms)
             up_bal, dn_bal = await asyncio.gather(
@@ -1604,9 +1646,10 @@ async def run():
                 # Secuencial para evitar carrera en el pool de conexiones del SDK
                 # (asyncio.gather con dos to_thread sobre el mismo client causaba
                 # "deque mutated during iteration" en urllib3).
-                _orders_res = await asyncio.to_thread(client.get_orders)
+                # _get_live_orders tiene TTL 3s → máx 1 llamada real/3s aunque se
+                # escaneen 15+ mercados por ciclo.
+                live_orders = await _get_live_orders(client)
                 clob_bal, _ = await get_collateral_balance_allowance(client)
-                live_orders = list(_orders_res) if _orders_res is not None else []
                 market_tokens = {mkt["up_token"], mkt["dn_token"]}
                 existing = [o for o in live_orders
                             if o.get("status") == "LIVE"
@@ -1705,6 +1748,10 @@ async def run():
                 "btc_open_price": _btc_open,
                 "up_bal": -1, "dn_bal": -1,
             }
+            # Invalidar cachés: balance de tokens y lista de órdenes cambian tras colocar
+            _live_orders_cache_ts = 0.0
+            _token_bal_cache.pop(mkt["up_token"], None)
+            _token_bal_cache.pop(mkt["dn_token"], None)
             if _btc_open:
                 log.info(" [BTC-FEED] Precio apertura BTC: $%.2f (umbral bail: %.1f%%)",
                          _btc_open, BAIL_BTC_PCT)
