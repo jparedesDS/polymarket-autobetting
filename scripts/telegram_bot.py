@@ -553,63 +553,21 @@ def _group_positions_by_market(positions: list) -> list[tuple[str, str, list[tup
 
 
 async def build_positions_text_async(positions: list | None = None) -> str:
-    """Posiciones agrupadas por mercado, etiqueta de hora como en consola."""
+    """Total de posiciones activas (valor en $)."""
     if positions is None:
         wallet = get_wallet_address()
         positions = await fetch_positions(wallet)
     if not positions:
-        wallet = get_wallet_address()
-        wallet_short = f"{wallet[:8]}…{wallet[-6:]}" if wallet and len(wallet) > 18 else (wallet or "—")
-        return (
-            f"{E['list']} **Posiciones**\n\n"
-            f"{E['warn']} Sin posiciones abiertas.\n"
-            f"Wallet: `{wallet_short}`\n"
-            "_Tip: comprueba COPY\\_TRADER\\_PROXY\\_WALLET en .env_"
-        )
+        return f"{E['pos']} **Pos:** $0.00"
 
-    groups      = _group_positions_by_market(positions[:40])
-    total_all   = 0.0
-    group_data  = []
+    total_all = 0.0
+    for p in positions:
+        v = _safe_float(p.get("currentValue"))
+        if v <= 0:
+            v = _safe_float(p.get("size")) * _safe_float(p.get("avgPrice"), 0.5)
+        total_all += v
 
-    for title, slug, group in groups:
-        label       = _market_label_from_title(title, slug)
-        total_value = 0.0
-        total_cost  = 0.0
-        legs        = []
-        for p, _ in group:
-            v = _safe_float(p.get("currentValue"))
-            if v <= 0:
-                v = _safe_float(p.get("size")) * _safe_float(p.get("avgPrice"), 0.5)
-            pnl = _safe_float(p.get("cashPnl"))
-            total_value += v
-            total_cost  += v - pnl
-            size    = _safe_float(p.get("size"), 0)
-            outcome = (p.get("outcome") or p.get("side") or "?").upper()[:2]
-            avg     = _safe_float(p.get("avgPrice"))
-            avg_s   = f"@{avg:.2f}" if avg > 0 else ""
-            legs.append(f"{outcome} {size:.0f}{avg_s}")
-        roi_pct   = (100.0 * (total_value - total_cost) / total_cost) if total_cost > 0 else 0.0
-        total_all += total_value
-        group_data.append((label, total_value, roi_pct, legs))
-
-    DIV = "━━━━━━━━━━━━━━━━━━━━━━━"
-    lines = [
-        f"{E['list']} **Posiciones** · {len(groups)} mercados · ${total_all:,.2f}",
-        DIV,
-    ]
-    for label, val, roi, legs in group_data:
-        emoji   = E["profit_up"] if roi >= 0 else E["profit_dn"]
-        sign    = "+" if roi >= 0 else ""
-        val_s   = f"${val:,.2f}"
-        roi_s   = f"{sign}{roi:.1f}%"
-        leg_str = "  ·  ".join(legs)
-        lines.append(f"{emoji}  *{label}*   {val_s}  ({roi_s})")
-        lines.append(f"     {leg_str} sh")
-        lines.append("")
-
-    if len(positions) > 40:
-        lines.append(f"_+{len(positions) - 40} posiciones más_")
-    return "\n".join(lines)
+    return f"{E['pos']} **Pos:** ${total_all:,.2f}"
 
 
 def positions_keyboard(positions: list):
@@ -1004,13 +962,11 @@ async def button(update, context):
             wallet = get_wallet_address()
             positions = await fetch_positions(wallet)
             text = await build_positions_text_async(positions)
-            reply_markup = positions_keyboard(positions) if positions else main_keyboard()
         except Exception as e:
             log.exception("positions")
             text = f"{E['warn']} Error: {e}"
-            reply_markup = main_keyboard()
         try:
-            await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=None)
+            await query.edit_message_text(text=text, reply_markup=main_keyboard(), parse_mode="Markdown")
         except BadRequest as e:
             if "not modified" not in str(e).lower():
                 raise
