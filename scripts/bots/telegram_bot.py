@@ -103,7 +103,7 @@ _TG_SESSION_FILE = DATA_DIR / "tg_session_5m.json"
 
 
 def _load_roi_general() -> tuple[float, str, str]:
-    """Lee start_balance y start_date de data/roi_baseline.json."""
+    """Lee start_balance, start_date y opcional start_time de data/roi_baseline.json."""
     try:
         import json as _json
         with open(_ROI_GENERAL_FILE, "r", encoding="utf-8") as _f:
@@ -111,9 +111,12 @@ def _load_roi_general() -> tuple[float, str, str]:
         _bal  = float(_d.get("start_balance", 0))
         _date = str(_d.get("start_date", ""))
         _label = _date[8:10] + "/" + _date[5:7] + "/" + _date[:4] if len(_date) == 10 else _date
+        _time = _d.get("start_time", "").strip()
+        if _time:
+            _label = f"{_label} {_time}"
         return (_bal, _date, _label)
     except Exception:
-        return (260.0, "2026-02-20", "20/02/2026")
+        return (0.0, "", "—")
 
 
 ROI_GENERAL_BASELINE_USD, ROI_GENERAL_DATE, ROI_GENERAL_DATE_LABEL = _load_roi_general()
