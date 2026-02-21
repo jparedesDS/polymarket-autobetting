@@ -460,8 +460,37 @@ async def build_dashboard_text_async() -> str:
     return "\n".join(lines)
 
 
+_RE_SLUG_TS = re.compile(r"-(\d{8,12})$")
+_RE_TITLE_TIME = re.compile(r"(\d{1,2}):(\d{2})\s*(AM|PM)", re.IGNORECASE)
+
+
+def _sort_key_for_market(slug: str, title: str) -> tuple:
+    """Clave de ordenación cronológica: (timeframe_prio, timestamp_unix_o_minutos)."""
+    # Prioridad por timeframe: 5m antes que 15m (o viceversa — aquí cronológico global)
+    tf_m = _RE_TIMEFRAME.search(slug)
+    tf   = (tf_m.group(2).lower() if tf_m else "zz")  # "5m" < "15m" < "zz"
+
+    # 1. Timestamp Unix en el slug (más fiable): e.g. btc-updown-15m-1740002700
+    m = _RE_SLUG_TS.search(slug)
+    if m:
+        return (int(m.group(1)), tf)
+
+    # 2. Fallback: hora de apertura del título "2:45PM–3:00PM"
+    times = _RE_TITLE_TIME.findall(title)
+    if times:
+        h, mn, ampm = times[0]
+        h, mn = int(h), int(mn)
+        if ampm.upper() == "PM" and h != 12:
+            h += 12
+        elif ampm.upper() == "AM" and h == 12:
+            h = 0
+        return (h * 60 + mn, tf)
+
+    return (0, tf)
+
+
 def _group_positions_by_market(positions: list) -> list[tuple[str, str, list[tuple[dict, int]]]]:
-    """Agrupa posiciones por conditionId. Cada grupo: (title, slug, [(pos, idx_original), ...])."""
+    """Agrupa posiciones por conditionId, ordenadas cronológicamente por hora de mercado."""
     by_cid: dict[str, list[tuple[dict, int]]] = {}
     for i, p in enumerate(positions):
         cid = p.get("conditionId") or p.get("condition_id") or ""
@@ -476,6 +505,8 @@ def _group_positions_by_market(positions: list) -> list[tuple[str, str, list[tup
         title = (p0.get("title") or p0.get("slug") or "?")[:50].strip()
         slug  = (p0.get("slug")  or p0.get("market") or "").lower()
         out.append((title, slug, group))
+    # Ordenar por hora de inicio del mercado
+    out.sort(key=lambda x: _sort_key_for_market(x[1], x[0]))
     return out
 
 
