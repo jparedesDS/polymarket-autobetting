@@ -24,6 +24,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.bot.colores import C
+from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
 from src.bot.ws_book_feed import WSBookFeed
 from src.bot.ws_btc_price_feed import WSBtcPriceFeed
 from src.polygon_rpc import get_polygon_w3
@@ -66,6 +67,7 @@ for _mod_logger_name in ("src.bot.ws_btc_price_feed", "src.bot.ws_book_feed"):
     _ml.propagate = False
 
 PAUSE_FILE = os.path.join(PROJECT_ROOT, "data", "pause_place_45_5m.txt")
+GRACEFUL_STOP_FILE = os.path.join(PROJECT_ROOT, "data", "place_45_5m_graceful_stop.txt")
 PID_FILE = os.path.join(PROJECT_ROOT, "data", "place_45_5m.pid")
 SESSION_DATA_FILE = Path(PROJECT_ROOT) / "data" / "session_5m.json"
 
@@ -192,10 +194,10 @@ DATA_API_HTTP_TIMEOUT = 5.0
 REF_EPOCH = 1771268400  # epoch anchor (alineado a 5 min)
 CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
 USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
-# Máx. redeems por pasada (1 redeem = 1 tx). Con 100 tx/día: ej. 5. 0 = sin límite
-MAX_REDEEMS_PER_RUN = max(0, int(os.getenv("PLACE_45_5M_MAX_REDEEMS_PER_RUN", "0") or 0))
-# Delay entre cada redeem en la misma pasada (evitar 429: relayer 25/min). 0 = desactivado. Recomendado 3.
-RELAYER_DELAY_BETWEEN_REDEEMS = max(0.0, float(os.getenv("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", "0") or 0))
+# Máx. redeems por pasada (1 redeem = 1 tx). Por defecto 5 para repartir carga y reducir 429. 0 = sin límite.
+MAX_REDEEMS_PER_RUN = max(0, int(os.getenv("PLACE_45_5M_MAX_REDEEMS_PER_RUN", "5") or 5))
+# Delay (s) entre cada redeem en la misma pasada (evitar 429: relayer ~25/min). Por defecto 3. 0 = desactivado.
+RELAYER_DELAY_BETWEEN_REDEEMS = max(0.0, float(os.getenv("PLACE_45_5M_RELAYER_DELAY_BETWEEN_REDEEMS", os.getenv("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", "3")) or 3))
 # Segundos entre pasadas de redeem (5m: 30s — mercados cierran cada 5min).
 # Sin este intervalo, try_redeem_all se llama cada 0.25s → docenas de calls/s a Gamma API.
 REDEEM_INTERVAL = max(0, int(os.getenv("PLACE_45_5M_REDEEM_INTERVAL_SECONDS", "30") or 30))
@@ -404,7 +406,7 @@ async def get_market_info(slug: str, force: bool = False) -> dict:
             return _cached
 
     last_err: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
                 r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
@@ -427,14 +429,15 @@ async def get_market_info(slug: str, force: bool = False) -> dict:
                 }
                 _mkt_info_cache[slug] = (result, time.monotonic())
                 return result
-        except (httpx.TimeoutException, httpx.HTTPStatusError) as e:
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as e:
             last_err = e
-            _retryable = isinstance(e, httpx.TimeoutException) or (
-                getattr(e, "response", None) is not None and e.response.status_code >= 500
+            _retryable = isinstance(e, (httpx.TimeoutException, httpx.ConnectError)) or (
+                getattr(e, "response", None) is not None and getattr(e.response, "status_code", 0) >= 500
             )
-            if attempt == 0 and _retryable:
-                log.debug(" Gamma API %s para %s — reintento en 1s", type(e).__name__, slug[:30])
-                await asyncio.sleep(1.0)
+            if attempt < 2 and _retryable:
+                _wait = 1.0 * (attempt + 1)
+                log.debug(" Gamma API %s para %s — reintento %d/3 en %.1fs", type(e).__name__, slug[:30], attempt + 2, _wait)
+                await asyncio.sleep(_wait)
                 continue
             raise
         except Exception:
@@ -509,9 +512,15 @@ def _write_pid_file():
 
 
 def _write_session_data(clob_bal: float) -> None:
-    """Escribe el estado de sesión actual a data/session_5m.json para que Telegram lo lea."""
+    """Escribe el estado de sesión actual a data/session_5m.json para que Telegram lo lea (balance, actividad, últimos errores)."""
     try:
         import json as _json
+        errs = SESSION_STATS.get("errors", [])
+        # Últimos 15 errores para Telegram (tipo + mensaje corto)
+        errs_safe = [
+            {"t": e.get("type", "?"), "e": (e.get("error") or e.get("hint") or "")[:80]}
+            for e in errs[-15:]
+        ]
         SESSION_DATA_FILE.parent.mkdir(exist_ok=True)
         SESSION_DATA_FILE.write_text(
             _json.dumps({
@@ -519,6 +528,17 @@ def _write_session_data(clob_bal: float) -> None:
                 "clob_bal": clob_bal,
                 "gain_estimate": SESSION_STATS.get("total_gain_estimate", 0.0),
                 "ts": time.time(),
+                "orders_placed": SESSION_STATS.get("orders_placed", 0),
+                "orders_failed": SESSION_STATS.get("orders_failed", 0),
+                "bail_outs": SESSION_STATS.get("bail_outs", 0),
+                "one_side_retry_failed": SESSION_STATS.get("one_side_retry_failed", 0),
+                "redemptions": SESSION_STATS.get("redemptions", 0),
+                "redeem_failed": SESSION_STATS.get("redeem_failed", 0),
+                "markets_entered": SESSION_STATS.get("markets_entered", 0),
+                "pairs_both_filled": SESSION_STATS.get("pairs_both_filled", 0),
+                "pairs_one_filled": SESSION_STATS.get("pairs_one_filled", 0),
+                "p_both_fill_model": P_BOTH_FILL_MODEL,
+                "errors": errs_safe,
             }),
             encoding="utf-8",
         )
@@ -542,18 +562,23 @@ def _stat_error(entry: dict) -> None:
         del errs[:-100]
 
 
-async def place_order(client, token_id: str, side_label: str, shares: float, price: float):
-    """Place a single limit buy order. Retry x2 en errores de red. Returns order ID or None."""
+async def place_order(client, token_id: str, side_label: str, shares: float, price: float, fee_bps: int | None = None):
+    """Place a single limit buy order. Retry x2 en errores de red. Returns order ID or None.
+    Si fee_bps se pasa (pre-fetch), no se llama a get_fee_rate_bps — evita fallos/retrasos en una pata.
+    """
     from py_clob_client.order_builder.constants import BUY
     from py_clob_client.clob_types import OrderArgs, OrderType
 
     expiration = int(time.time()) + 3600
+    if fee_bps is None:
+        fee_bps = get_fee_rate_bps(token_id, client)
     order_args = OrderArgs(
         token_id=token_id,
         price=price,
         size=round(shares, 1),
         side=BUY,
         expiration=expiration,
+        fee_rate_bps=fee_bps,
     )
     _MAX_ATTEMPTS = 3
     for _attempt in range(_MAX_ATTEMPTS):
@@ -589,6 +614,9 @@ async def place_order(client, token_id: str, side_label: str, shares: float, pri
             _stat_error({"type": "place_order", "side": side_label, "error": err_msg,
                          "attempts": _attempt + 1})
             log.error(" %s[BUY FAILED]%s %s — %s", C.G, C.X, side_label, err_msg)
+            fee_hint = get_fee_rejection_hint(err_msg)
+            if fee_hint:
+                log.info("  → %s", fee_hint)
             return None
     return None
 
@@ -713,14 +741,16 @@ async def sell_at_bid(
             log.info(" %s[SELL]%s %s %.0f @ %.2f est. PnL $%.2f", C.R, C.X, side_label, shares, best_bid, pnl_est)
         log.debug("[BAIL_SELL] side=%s shares=%.0f bid=%.4f pnl_est=$%.2f", side_label, shares, best_bid, pnl_est)
 
-        # 2. Crear y enviar orden
+        # 2. Crear y enviar orden (fee_rate_bps requerido en mercados 5m desde feb 2026)
         size_int   = max(1, int(round(shares)))
+        fee_bps = get_fee_rate_bps(token_id, client)
         order_args = OrderArgs(
             token_id=token_id,
             price=best_bid,
             size=float(size_int),
             side=SELL,
             expiration=int(time.time()) + 300,
+            fee_rate_bps=fee_bps,
         )
         signed = await asyncio.to_thread(client.create_order, order_args)
         result = await asyncio.to_thread(client.post_order, signed, OrderType.GTD)
@@ -736,23 +766,33 @@ async def sell_at_bid(
         hint = _sell_error_hint(e)
         _stat_error({"type": "sell", "side": side_label, "error": hint[:200]})
         log.error(" %s[SELL FAILED]%s %s — %s", C.R, C.X, side_label, hint)
+        fee_hint = get_fee_rejection_hint(hint)
+        if fee_hint:
+            log.info("  → %s", fee_hint)
     return None
 
 
 async def cancel_market_orders(client, token_ids: set):
-    """Cancel all live orders for the given token IDs. Async para no bloquear el event loop."""
-    try:
-        orders = await asyncio.to_thread(client.get_orders)
-        to_cancel = [o["id"] for o in orders
-                  if o.get("status") == "LIVE"
-                  and o.get("asset_id") in token_ids
-                  and "id" in o]
-        if to_cancel:
-            await asyncio.to_thread(client.cancel_orders, to_cancel)
-            log.info(" %sCancelled %d order(s)%s", C.Y, len(to_cancel), C.X)
-    except Exception as e:
-        _stat_error({"type": "cancel", "error": str(e)})
-        log.error(" Error cancelling: %s", e)
+    """Cancel all live orders for the given token IDs. Reintento 1 vez en fallo de red."""
+    for attempt in range(2):
+        try:
+            orders = await asyncio.to_thread(client.get_orders)
+            to_cancel = [o["id"] for o in orders
+                      if o.get("status") == "LIVE"
+                      and o.get("asset_id") in token_ids
+                      and "id" in o]
+            if to_cancel:
+                await asyncio.to_thread(client.cancel_orders, to_cancel)
+                log.info(" %sCancelled %d order(s)%s", C.Y, len(to_cancel), C.X)
+            return
+        except Exception as e:
+            _stat_error({"type": "cancel", "error": str(e)})
+            log.error(" Error cancelling: %s", e)
+            if attempt == 0 and ("timeout" in str(e).lower() or "connection" in str(e).lower() or "429" in str(e)):
+                log.debug(" Reintento cancel en 0.5s")
+                await asyncio.sleep(0.5)
+                continue
+            break
 
 
 async def _do_bail(client, ws_feed, up_token: str, dn_token: str, token: str, side: str, bal: float) -> bool:
@@ -1061,7 +1101,8 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
         redeemed = []
         redeemed_this_run = 0
         attempted = 0
-        for ts, info in list(past_markets.items()):
+        # Ordenar por ts ascendente para reclamar antes los mercados más antiguos (ej. 10:15–10:20)
+        for ts, info in sorted(past_markets.items(), key=lambda x: x[0]):
             if MAX_REDEEMS_PER_RUN and redeemed_this_run >= MAX_REDEEMS_PER_RUN:
                 break
             if info.get("redeemed"):
@@ -1149,7 +1190,8 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
     redeemed = []
     redeemed_this_run = 0
     _pass_had_failure = False
-    for ts, info in list(past_markets.items()):
+    # Ordenar por ts ascendente para no dejar antiguos sin reclamar
+    for ts, info in sorted(past_markets.items(), key=lambda x: x[0]):
         if MAX_REDEEMS_PER_RUN and redeemed_this_run >= MAX_REDEEMS_PER_RUN:
             log.info(" %s[REDEEM]%s límite por pasada (%d), resto en siguiente ciclo", C.Y, C.X, MAX_REDEEMS_PER_RUN)
             break
@@ -1649,11 +1691,24 @@ async def run():
             await asyncio.sleep(10)
             continue
 
+        _graceful_stop = os.path.exists(GRACEFUL_STOP_FILE)
+        if _graceful_stop and loop_count % 20 == 0:
+            log.info(" %s[PARADA SEGURA]%s No nuevas órdenes; solo redeems/bails hasta quedar vacío.", C.Y, C.X)
+
         now = int(time.time())
 
-        # Limpiar diccionarios al inicio del ciclo con el `now` fresco
+        # Limpiar diccionarios al inicio del ciclo con el `now` fresco.
+        # No quitar de past_markets los que aún no están redeemed/bailed, para no perder
+        # mercados que el relayer no pudo reclamar y sí podrían ir on-chain después.
         _cutoff_now = now - 7200
-        past_markets = {ts: v for ts, v in past_markets.items() if ts > _cutoff_now}
+        _cutoff_keep_pending = now - 86400 * 2  # 2 días: límite para pendientes (evitar dict infinito)
+        def _keep_past(ts: int, v: dict) -> bool:
+            if ts > _cutoff_now:
+                return True
+            if v.get("redeemed") or v.get("bailed"):
+                return False
+            return ts > _cutoff_keep_pending
+        past_markets = {ts: v for ts, v in past_markets.items() if _keep_past(ts, v)}
         placed_markets = {ts for ts in placed_markets if ts > _cutoff_now}
         last_ws_prices = {ts: v for ts, v in last_ws_prices.items() if ts > _cutoff_now}
 
@@ -1670,8 +1725,10 @@ async def run():
             ws_feed.cleanup_tokens(_active_tokens)
 
         timestamps = next_market_timestamps(now)
+        # Parada segura: no abrir nuevos mercados; solo redeems/bails en el resto del ciclo
+        _ts_to_scan = [] if _graceful_stop else timestamps
 
-        for ts in timestamps:
+        for ts in _ts_to_scan:
             if ts in placed_markets:
                 continue
 
@@ -1712,14 +1769,23 @@ async def run():
                 log.debug(" Ya hay posición en %s (UP=%.1f DN=%.1f) — skipping", slug, up_bal, dn_bal)
                 continue
 
+            # Reintento 1 vez en fallo de red (get_orders/get_balance) para no saltar mercado por un Request exception puntual
+            live_orders: list = []
+            clob_bal = -1.0
+            for _check_attempt in range(2):
+                try:
+                    live_orders = await _get_live_orders(client)
+                    clob_bal, _ = await get_collateral_balance_allowance(client)
+                    break
+                except Exception as _e:
+                    err_s = str(_e).lower()
+                    if _check_attempt == 0 and ("request" in err_s or "timeout" in err_s or "connection" in err_s):
+                        log.debug(" Checks órdenes/balance falló (intento 1): %s — reintento en 0.5s", type(_e).__name__)
+                        await asyncio.sleep(0.5)
+                        continue
+                    log.debug(" Error en checks de órdenes/balance: %s", _e)
+                    break
             try:
-                # Secuencial para evitar carrera en el pool de conexiones del SDK
-                # (asyncio.gather con dos to_thread sobre el mismo client causaba
-                # "deque mutated during iteration" en urllib3).
-                # _get_live_orders tiene TTL 3s → máx 1 llamada real/3s aunque se
-                # escaneen 15+ mercados por ciclo.
-                live_orders = await _get_live_orders(client)
-                clob_bal, _ = await get_collateral_balance_allowance(client)
                 market_tokens = {mkt["up_token"], mkt["dn_token"]}
                 existing = [o for o in live_orders
                             if o.get("status") == "LIVE"
@@ -1798,10 +1864,15 @@ async def run():
                 except Exception as _de:
                     log.debug(" REST depth fallback falló: %s — entrando sin check", _de)
 
+            # --- Pre-fetch fee para ambas patas en paralelo (evita fallo/timeout en una sola pata) ---
+            fee_up, fee_dn = await asyncio.gather(
+                asyncio.to_thread(get_fee_rate_bps, mkt["up_token"], client),
+                asyncio.to_thread(get_fee_rate_bps, mkt["dn_token"], client),
+            )
             # --- Colocar UP y DOWN en PARALELO (máxima velocidad para tener ambas en libro) ---
             up_id, dn_id = await asyncio.gather(
-                place_order(client, mkt["up_token"], "UP ", SHARES_UP, PRICE),
-                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE),
+                place_order(client, mkt["up_token"], "UP ", SHARES_UP, PRICE, fee_bps=fee_up),
+                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE, fee_bps=fee_dn),
             )
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
@@ -1815,7 +1886,8 @@ async def run():
                 failed_shares = SHARES_DOWN if up_id else SHARES_UP
                 success_token = mkt["up_token"] if up_id else mkt["dn_token"]
                 await asyncio.sleep(0.35)  # breve pausa antes de retry
-                retry_id = await place_order(client, failed_token, failed_label, failed_shares, PRICE)
+                failed_fee_bps = get_fee_rate_bps(failed_token, client)
+                retry_id = await place_order(client, failed_token, failed_label, failed_shares, PRICE, fee_bps=failed_fee_bps)
                 if retry_id:
                     placed = 2
                     log.info(" %s[ONE-SIDE] Retry OK — segunda orden colocada.%s", C.G, C.X)
@@ -1887,6 +1959,36 @@ async def run():
             clob_bal, _ = await get_collateral_balance_allowance(client, force=True)
             if clob_bal >= 0:
                 _update_kelly_from_balance(clob_bal)
+
+        # Parada segura: cuando todos los mercados están redeemed o bailed, notificar y salir
+        if _graceful_stop and past_markets:
+            _pending = [ts for ts, info in past_markets.items() if not info.get("redeemed") and not info.get("bailed")]
+            if not _pending:
+                try:
+                    if os.path.exists(GRACEFUL_STOP_FILE):
+                        os.remove(GRACEFUL_STOP_FILE)
+                except Exception:
+                    pass
+                _alert(
+                    "✅ [5m] Parada segura completada — todos los mercados cerrados (redeems/bails). Dinero recuperado. Bot detenido.",
+                    "info",
+                    "place_45_5m",
+                )
+                log.info(" %s[PARADA SEGURA]%s Todos los mercados cerrados. Notificación enviada. Saliendo.", C.G, C.X)
+                break
+        elif _graceful_stop and not past_markets:
+            try:
+                if os.path.exists(GRACEFUL_STOP_FILE):
+                    os.remove(GRACEFUL_STOP_FILE)
+            except Exception:
+                pass
+            _alert(
+                "✅ [5m] Parada segura completada — no había posiciones abiertas. Bot detenido.",
+                "info",
+                "place_45_5m",
+            )
+            log.info(" %s[PARADA SEGURA]%s Sin posiciones. Notificación enviada. Saliendo.", C.G, C.X)
+            break
 
         for ts, info in past_markets.items():
             if info.get("bailed") or info.get("redeemed"):

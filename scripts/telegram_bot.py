@@ -35,6 +35,7 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
 import httpx
+from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
 from src.polygon_rpc import get_polygon_w3
 
 # Límite hard de la API de Telegram (caracteres por mensaje)
@@ -78,6 +79,7 @@ DATA_DIR = Path(PROJECT_ROOT) / "data"
 RESTART_REQUEST_FILE = DATA_DIR / "restart_request.txt"
 PAUSE_PLACE_45_FILE = DATA_DIR / "pause_place_45.txt"
 PAUSE_PLACE_45_5M_FILE = DATA_DIR / "pause_place_45_5m.txt"
+GRACEFUL_STOP_5M_FILE = DATA_DIR / "place_45_5m_graceful_stop.txt"
 PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
 # ROI 24h baseline (resets daily at 00:00 Madrid)
 ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
@@ -333,12 +335,14 @@ def _sell_at_bid(client, token_id: str, shares: float, label: str) -> tuple[bool
         if best_bid <= 0:
             return False, "invalid bid"
         size_int = max(1, int(round(shares)))
+        fee_bps = get_fee_rate_bps(token_id, client)
         order_args = OrderArgs(
             token_id=token_id,
             price=best_bid,
             size=float(size_int),
             side=SELL,
             expiration=int(time.time()) + 300,
+            fee_rate_bps=fee_bps,
         )
         signed = client.create_order(order_args)
         result = client.post_order(signed, OrderType.GTD)
@@ -353,6 +357,9 @@ def _sell_at_bid(client, token_id: str, shares: float, label: str) -> tuple[bool
         elif "429" in msg:
             msg = "rate limit; reintentar más tarde"
         log.warning("Telegram SELL failed %s: %s", label[:20], msg)
+        fee_hint = get_fee_rejection_hint(msg)
+        if fee_hint:
+            log.info("  → %s", fee_hint)
         return False, msg
     return False, "error desconocido"
 
@@ -500,14 +507,11 @@ async def build_dashboard_text_async() -> str:
 
     usdc_str  = f"${usdc:,.2f}"              if usdc >= 0 else "—"
     clob_str  = f"${clob_bal:,.2f}"          if clob_bal >= 0 else "—"
-    pol_str   = f"{pol:.4f} POL"             if pol  >= 0 else "—"
     pos_val_s = f"${total_value:,.2f}"
-    # Total = wallet USDC + valor posiciones. CLOB se muestra aparte (es el cash en Polymarket;
-    # sumar CLOB + posiciones sería correcto si la API posiciones solo devuelve tokens, pero
-    # si en algún caso incluyera equity total, se duplicaría; por eso Total = usdc + posiciones
-    # y CLOB es informativo).
-    _full_total = (usdc if usdc >= 0 else 0) + total_value
-    total_s   = f"${_full_total:,.2f}" if usdc >= 0 else pos_val_s
+    # Total = solo posiciones + CLOB (USDC.e en bot). Sin POL ni wallet USDC.e.
+    _clob = clob_bal if clob_bal >= 0 else 0
+    _full_total = total_value + _clob
+    total_s    = f"${_full_total:,.2f}"
 
     DIV = "━━━━━━━━━━━━━━━━━━━━━━━"
     sep = "─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─"
@@ -521,20 +525,18 @@ async def build_dashboard_text_async() -> str:
     ]
 
     # ── BALANCE ───────────────────────────────────────────────────────────────
-    # Sin escapes \ ( ) . : Telegram usa parse_mode=Markdown legacy, no MarkdownV2
-    clob_line = f"  CLOB (bot)    {_escape_md(clob_str)}" if clob_bal >= 0 else ""
+    # Solo posiciones y CLOB (USDC.e). Total = posiciones + CLOB. Sin POL en este bloque.
+    clob_line = f"  CLOB (USDC.e) {_escape_md(clob_str)}" if clob_bal >= 0 else ""
     _balance_lines = [
         DIV,
         f"{E['money']} **Balance**",
-        f"  USDC.e        {_escape_md(usdc_str)}",
+        f"  Posiciones    {_escape_md(pos_val_s)}  _({len(positions)} pos)_",
     ]
     if clob_line:
         _balance_lines.append(clob_line)
     _balance_lines += [
-        f"  Posiciones    {_escape_md(pos_val_s)}  _({len(positions)} pos)_",
-        f"  {E['gas']} POL (gas)   {_escape_md(pol_str)}",
         f"  {sep}",
-        f"  **Total**     {_escape_md(total_s)}",
+        f"  **Total**     {_escape_md(total_s)}  _(pos + CLOB)_",
         "",
     ]
     lines += _balance_lines
@@ -588,6 +590,44 @@ async def build_dashboard_text_async() -> str:
         )
     if roi_lines:
         lines += [DIV, f"{E['market']} **Rendimiento**"] + roi_lines + [""]
+
+    # ── ACTIVIDAD (como en consola: órdenes, bail, one-side, redeems) ─────────
+    o_ok = _sess.get("orders_placed") if _sess else None
+    if _sess is not None and o_ok is not None:
+        o_err = _sess.get("orders_failed", 0)
+        bails = _sess.get("bail_outs", 0)
+        one_side = _sess.get("one_side_retry_failed", 0)
+        r_ok = _sess.get("redemptions", 0)
+        r_err = _sess.get("redeem_failed", 0)
+        _gain = _sess.get("gain_estimate", 0.0)
+        act_lines = [
+            DIV,
+            f"{E['list']} **Actividad**",
+            f"  Órdenes   {o_ok} ok  {o_err} err   Bail-outs: {bails}   One-side retry fail: {one_side}",
+            f"  Redeems   {r_ok} ok  {r_err} err   Est. ganancia: ${_gain:,.2f}",
+        ]
+        n_both = _sess.get("pairs_both_filled", 0) or 0
+        n_one = _sess.get("pairs_one_filled", 0) or 0
+        n_resolved = n_both + n_one + bails
+        if n_resolved > 0:
+            fill_real = min(1.0, n_both / n_resolved)
+            fill_model = float(_sess.get("p_both_fill_model", 0.74) or 0.74)
+            delta = fill_real - fill_model
+            delta_s = f"{'+' if delta >= 0 else ''}{delta:.1%}"
+            act_lines.append(f"  Fill real: {fill_real:.0%}   modelo {fill_model:.0%}   Δ{delta_s}")
+        act_lines.append("")
+        lines += act_lines
+        # Últimos errores (máx 3) para que se vayan actualizando
+        err_list = _sess.get("errors") or []
+        if err_list:
+            err_preview = []
+            for e in err_list[-3:]:
+                msg = (e.get("e") or e.get("error") or "?")[:60].strip()
+                t = e.get("t") or e.get("type") or "?"
+                if msg:
+                    err_preview.append(f"  ⚠ {_escape_md(t)}: {_escape_md(msg)}")
+            if err_preview:
+                lines += [f"  **Errores** _(últimos)_"] + err_preview + [""]
 
     # ── PIE ───────────────────────────────────────────────────────────────────
     lines.append(f"{E['refresh']} _Actualizado {now_madrid.strftime('%H:%M:%S')}_")
@@ -926,6 +966,7 @@ def bot_5m_keyboard():
         InlineKeyboardButton("⏸ Pausar" if not paused else "▶️ Reanudar",
                              callback_data="pause_5m" if not paused else "resume_5m"),
     ])
+    rows.append([InlineKeyboardButton("🛑 Parada segura", callback_data="graceful_stop_5m")])
     rows.append([InlineKeyboardButton("⚙️ Parámetros", callback_data="params_5m")])
     rows.append([InlineKeyboardButton(f"{E['back']} Bots", callback_data="bots")])
     return InlineKeyboardMarkup(rows)
@@ -1369,6 +1410,20 @@ async def button(update, context):
         return
     if data == "resume_5m":
         await _do_resume("place_45_5m", PAUSE_PLACE_45_5M_FILE, bot_5m_keyboard)
+        return
+    if data == "graceful_stop_5m":
+        await query.answer()
+        try:
+            DATA_DIR.mkdir(exist_ok=True)
+            GRACEFUL_STOP_5M_FILE.write_text("1", encoding="utf-8")
+            alert = (
+                f"🛑 **Parada segura (place\\_45\\_5m)** activada.\n\n"
+                "El bot dejará de abrir nuevos mercados y solo hará redeems (y bails si toca) hasta quedar vacío. "
+                "Cuando termine, recibirás una notificación por Telegram y el bot se detendrá."
+            )
+        except Exception as exc:
+            alert = f"{E['warn']} Error al activar parada segura: {_escape_md(str(exc))}"
+        await query.edit_message_text(text=alert, reply_markup=bot_5m_keyboard(), parse_mode="Markdown")
         return
     # compatibilidad con callbacks antiguos
     if data == "pause_place45":

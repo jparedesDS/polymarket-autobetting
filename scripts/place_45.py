@@ -23,6 +23,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.bot.colores import C
+from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
 from src.utils.alerts import push_alert as _alert
 from src.bot.dashboard import DashboardLogHandler, make_dashboard
 from src.bot.ws_book_feed import WSBookFeed
@@ -345,33 +346,52 @@ _MKT_INFO_TTL = 45.0  # s — los mercados 15m duran 900s, 45s de caché es segu
 
 
 async def get_market_info(slug: str, force: bool = False) -> dict:
-    """Fetch market info from gamma API con caché TTL=45s."""
+    """Fetch market info from gamma API con caché TTL=45s. 3 intentos en timeout/5xx/ConnectError."""
     now_m = time.monotonic()
     if not force and slug in _mkt_info_cache:
         _cached, _ts = _mkt_info_cache[slug]
         if now_m - _ts < _MKT_INFO_TTL and not _cached.get("closed"):
             return _cached
-    async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
-        r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
-        r.raise_for_status()
-        data = r.json()
-        if not data:
-            raise ValueError(f"No event found for slug: {slug}")
-        markets = data[0].get("markets") or []
-        if not markets:
-            raise ValueError(f"No markets in event for slug: {slug}")
-        m = markets[0]
-        tokens = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
-        result = {
-            "up_token": tokens[0],
-            "dn_token": tokens[1],
-            "title": m.get("question", slug),
-            "conditionId": m.get("conditionId", ""),
-            "closed": m.get("closed", False),
-            "neg_risk": m.get("negRisk", False),
-        }
-        _mkt_info_cache[slug] = (result, now_m)
-        return result
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=GAMMA_HTTP_TIMEOUT) as c:
+                r = await c.get(f"{GAMMA_URL}/events", params={"slug": slug})
+                r.raise_for_status()
+                data = r.json()
+                if not data:
+                    raise ValueError(f"No event found for slug: {slug}")
+                markets = data[0].get("markets") or []
+                if not markets:
+                    raise ValueError(f"No markets in event for slug: {slug}")
+                m = markets[0]
+                tokens = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
+                result = {
+                    "up_token": tokens[0],
+                    "dn_token": tokens[1],
+                    "title": m.get("question", slug),
+                    "conditionId": m.get("conditionId", ""),
+                    "closed": m.get("closed", False),
+                    "neg_risk": m.get("negRisk", False),
+                }
+                _mkt_info_cache[slug] = (result, now_m)
+                return result
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as e:
+            last_err = e
+            _retryable = isinstance(e, (httpx.TimeoutException, httpx.ConnectError)) or (
+                getattr(e, "response", None) is not None and getattr(e.response, "status_code", 0) >= 500
+            )
+            if attempt < 2 and _retryable:
+                _wait = 1.0 * (attempt + 1)
+                log.debug(" Gamma API %s para %s — reintento %d/3 en %.1fs", type(e).__name__, slug[:30], attempt + 2, _wait)
+                await asyncio.sleep(_wait)
+                continue
+            raise
+        except Exception:
+            raise
+    if last_err:
+        raise last_err
+    raise ValueError(f"No event found for slug: {slug}")
 
 
 def _update_kelly_from_balance(bal: float) -> None:
@@ -560,18 +580,21 @@ def _stat_error(entry: dict) -> None:
         del errs[:-100]  # conservar solo los 100 más recientes
 
 
-async def place_order(client, token_id: str, side_label: str, shares: float, price: float):
-    """Place a single limit buy order. Retry x2 en errores de red. Returns order ID or None."""
+async def place_order(client, token_id: str, side_label: str, shares: float, price: float, fee_bps: int | None = None):
+    """Place a single limit buy order. Retry x2 en errores de red. Si fee_bps se pasa (pre-fetch), no se llama get_fee_rate_bps."""
     from py_clob_client.order_builder.constants import BUY
     from py_clob_client.clob_types import OrderArgs, OrderType
 
     expiration = int(time.time()) + 3600
+    if fee_bps is None:
+        fee_bps = get_fee_rate_bps(token_id, client)
     order_args = OrderArgs(
         token_id=token_id,
         price=price,
         size=round(shares, 1),
         side=BUY,
         expiration=expiration,
+        fee_rate_bps=fee_bps,
     )
     _MAX_ATTEMPTS = 3
     for _attempt in range(_MAX_ATTEMPTS):
@@ -612,6 +635,9 @@ async def place_order(client, token_id: str, side_label: str, shares: float, pri
             _stat_error({"type": "place_order", "side": side_label, "error": err_msg,
                          "attempts": _attempt + 1})
             log.error(" [BUY FAILED] %s — %s", side_label, err_msg)
+            fee_hint = get_fee_rejection_hint(err_msg)
+            if fee_hint:
+                log.info("  → %s", fee_hint)
             log.debug("[ERROR] place_order %s: %s\n%s", side_label, e, traceback.format_exc())
             return None
     return None
@@ -674,14 +700,16 @@ async def sell_at_bid(
         log.debug("[BAIL_SELL] side=%s shares=%.0f bid=%.4f pnl_est=$%.2f",
                   side_label, shares, best_bid, pnl_est)
 
-        # 2. Crear y enviar orden
+        # 2. Crear y enviar orden (fee_rate_bps requerido en mercados fee-enabled desde feb 2026)
         size_int   = max(1, int(round(shares)))
+        fee_bps = get_fee_rate_bps(token_id, client)
         order_args = OrderArgs(
             token_id=token_id,
             price=best_bid,
             size=float(size_int),
             side=SELL,
             expiration=int(time.time()) + 300,
+            fee_rate_bps=fee_bps,
         )
         signed = await asyncio.to_thread(client.create_order, order_args)
         result = await asyncio.to_thread(client.post_order, signed, OrderType.GTD)
@@ -705,26 +733,36 @@ async def sell_at_bid(
         else:
             hint = _simple_error(e) or "venta rechazada"
         log.error(" [SELL FAILED] %s — %s", side_label, hint)
+        fee_hint = get_fee_rejection_hint(hint)
+        if fee_hint:
+            log.info("  → %s", fee_hint)
         _stat_error({"type": "sell", "side": side_label, "error": hint[:200]})
         log.debug("[ERROR] sell_at_bid %s: %s\n%s", side_label, e, traceback.format_exc())
     return None
 
 
 async def cancel_market_orders(client, token_ids: set):
-    """Cancel all live orders for the given token IDs. Async para no bloquear el event loop."""
-    try:
-        orders = await asyncio.to_thread(client.get_orders)
-        to_cancel = [o["id"] for o in orders
-                  if o.get("status") == "LIVE"
-                  and o.get("asset_id") in token_ids
-                  and "id" in o]
-        if to_cancel:
-            await asyncio.to_thread(client.cancel_orders, to_cancel)
-            log.info(" Cancelled %d order(s)", len(to_cancel))
-    except Exception as e:
-        _stat_error({"type": "cancel", "error": str(e)})
-        log.error(" Error cancelling: %s", e)
-        log.debug("[ERROR] cancel_market_orders: %s\n%s", e, traceback.format_exc())
+    """Cancel all live orders for the given token IDs. Reintento 1 vez en fallo de red."""
+    for attempt in range(2):
+        try:
+            orders = await asyncio.to_thread(client.get_orders)
+            to_cancel = [o["id"] for o in orders
+                      if o.get("status") == "LIVE"
+                      and o.get("asset_id") in token_ids
+                      and "id" in o]
+            if to_cancel:
+                await asyncio.to_thread(client.cancel_orders, to_cancel)
+                log.info(" Cancelled %d order(s)", len(to_cancel))
+            return
+        except Exception as e:
+            _stat_error({"type": "cancel", "error": str(e)})
+            log.error(" Error cancelling: %s", e)
+            if attempt == 0 and ("timeout" in str(e).lower() or "connection" in str(e).lower() or "429" in str(e)):
+                log.debug(" Reintento cancel en 0.5s")
+                await asyncio.sleep(0.5)
+                continue
+            log.debug("[ERROR] cancel_market_orders: %s\n%s", e, traceback.format_exc())
+            break
 
 
 async def _do_bail(client, ws_feed, up_token: str, dn_token: str, token: str, side: str, bal: float) -> bool:
@@ -1706,13 +1744,26 @@ async def run():
                 log.info("=" * 55)
                 continue
 
+            # Reintento 1 vez en fallo de red para no saltar mercado por un Request exception puntual
+            live_orders = []
+            clob_bal = -1.0
+            for _check_attempt in range(2):
+                try:
+                    _orders_res, (clob_bal, _) = await asyncio.gather(
+                        asyncio.to_thread(client.get_orders),
+                        get_collateral_balance_allowance(client),
+                    )
+                    live_orders = _orders_res if isinstance(_orders_res, list) else []
+                    break
+                except Exception as _e:
+                    err_s = str(_e).lower()
+                    if _check_attempt == 0 and ("request" in err_s or "timeout" in err_s or "connection" in err_s):
+                        log.debug(" Checks órdenes/balance falló (intento 1): %s — reintento en 0.5s", type(_e).__name__)
+                        await asyncio.sleep(0.5)
+                        continue
+                    log.debug(" Error en checks de órdenes/balance: %s", _e)
+                    break
             try:
-                # Paralelizar get_orders + get_collateral_balance (ahorra ~300-500ms)
-                _orders_res, (clob_bal, _) = await asyncio.gather(
-                    asyncio.to_thread(client.get_orders),
-                    get_collateral_balance_allowance(client),
-                )
-                live_orders = _orders_res if isinstance(_orders_res, list) else []
                 market_tokens = {mkt["up_token"], mkt["dn_token"]}
                 existing = [o for o in live_orders
                             if o.get("status") == "LIVE"
@@ -1763,23 +1814,42 @@ async def run():
             else:
                 log.debug(" WS book sin datos — omitiendo depth check (órdenes maker normales)")
 
+            # --- Pre-fetch fee para ambas patas (evita fallo/timeout en una sola pata) ---
+            fee_up, fee_dn = await asyncio.gather(
+                asyncio.to_thread(get_fee_rate_bps, mkt["up_token"], client),
+                asyncio.to_thread(get_fee_rate_bps, mkt["dn_token"], client),
+            )
             # --- Colocar UP y DOWN en PARALELO (reduce riesgo ejecución no-atómica) ---
             up_id, dn_id = await asyncio.gather(
-                place_order(client, mkt["up_token"], "UP ", SHARES_UP, PRICE),
-                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE),
+                place_order(client, mkt["up_token"], "UP ", SHARES_UP, PRICE, fee_bps=fee_up),
+                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE, fee_bps=fee_dn),
             )
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
             log.info(" Done: %d order(s) placed (paralelo). Max cost this market: $%.2f", placed, BUDGET_PER_MARKET)
 
+            if placed == 1:
+                failed_token = mkt["dn_token"] if up_id else mkt["up_token"]
+                failed_label = "DOWN" if up_id else "UP "
+                failed_shares = SHARES_DOWN if up_id else SHARES_UP
+                success_token = mkt["up_token"] if up_id else mkt["dn_token"]
+                await asyncio.sleep(0.35)
+                failed_fee_bps = get_fee_rate_bps(failed_token, client)
+                retry_id = await place_order(client, failed_token, failed_label, failed_shares, PRICE, fee_bps=failed_fee_bps)
+                if retry_id:
+                    placed = 2
+                    log.info(" [ONE-SIDE] Retry OK — segunda orden colocada.")
+                else:
+                    await cancel_market_orders(client, {success_token})
+                    log.warning(" [ONE-SIDE] Retry fallido — orden única cancelada para evitar one-sided.")
+                    continue
+            elif placed == 0:
+                log.debug(" Ambas órdenes fallaron — siguiente ciclo reintenta.")
+                continue
+
             if placed > 0:
                 SESSION_STATS["markets_entered"] += 1
-            if placed == 1:
-                missing = "DN" if up_id else "UP"
-                log.warning(" [ONE-SIDE] Solo %s colocado — exposición one-sided si llena.",
-                            "UP" if up_id else "DN")
-                log.debug("[ONE_SIDE] ts=%d missing_leg=%s", ts, missing)
-            elif placed == 2:
+            if placed == 2:
                 log.debug("[MARKET_ENTERED] ts=%d ambas órdenes en el book", ts)
 
             placed_markets.add(ts)

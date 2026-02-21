@@ -33,6 +33,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.bot.colores import C
+from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
 from src.polygon_rpc import get_polygon_w3
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
@@ -511,12 +512,14 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
         if best_bid <= 0:
             return None
         size_int = max(1, int(round(shares)))
+        fee_bps = get_fee_rate_bps(token_id, client)
         order_args = OrderArgs(
             token_id=token_id,
             price=best_bid,
             size=float(size_int),
             side=SELL,
             expiration=int(time.time()) + 300,
+            fee_rate_bps=fee_bps,
         )
         signed = client.create_order(order_args)
         result = client.post_order(signed, OrderType.GTD)
@@ -526,8 +529,12 @@ def sell_at_bid(client, token_id: str, shares: float, side_label: str) -> str | 
             log.info(" %s[SELL]%s %s %.0f @ %.2f [%s]", C.R, C.X, side_label, shares, best_bid, oid[:12])
             return oid
     except Exception as e:
-        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": str(e)[:200]})
-        log.error(" %s[SELL FAILED]%s %s", C.R, C.X, side_label)
+        err_msg = str(e)[:200]
+        SESSION_STATS["errors"].append({"type": "sell", "side": side_label, "error": err_msg})
+        log.error(" %s[SELL FAILED]%s %s — %s", C.R, C.X, side_label, err_msg[:80])
+        fee_hint = get_fee_rejection_hint(err_msg)
+        if fee_hint:
+            log.info("  → %s", fee_hint)
         log.debug("[ERROR] sell_at_bid: %s\n%s", e, traceback.format_exc())
     return None
 
@@ -832,12 +839,14 @@ def place_buy(client, asset_id: str, usd_amount: float, label: str,
         size_int = int(round(size))
         if size_int < 1:
             return False
+        fee_bps = get_fee_rate_bps(asset_id, client)
         order_args = OrderArgs(
             token_id=asset_id,
             price=best_ask,
             size=float(size_int),
             side=BUY,
             expiration=int(time.time()) + 3600,
+            fee_rate_bps=fee_bps,
         )
         signed = client.create_order(order_args)
         result = client.post_order(signed, OrderType.GTD)
@@ -852,6 +861,9 @@ def place_buy(client, asset_id: str, usd_amount: float, label: str,
         hint = _simple_error(e)
         SESSION_STATS["errors"].append({"type": "buy", "error": str(e)[:200], "hint": hint})
         log.error(" %s[BUY FAILED]%s %s — %s", C.G, C.X, label, hint)
+        fee_hint = get_fee_rejection_hint(hint)
+        if fee_hint:
+            log.info("  → %s", fee_hint)
         log.debug("[ERROR] place_buy: %s\n%s", e, traceback.format_exc())
     return False
 
