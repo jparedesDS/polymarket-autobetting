@@ -643,7 +643,7 @@ def get_place_45_params() -> str:
         f"💰 Kelly fraction : {e('PLACE_45_KELLY_FRACTION','0.13')}",
         f"📈 Max mercados   : {e('PLACE_45_MAX_MARKETS_EXPOSURE','2')}",
         f"🎯 Precio entrada : 0.45",
-        f"🛡 Bail price     : {e('PLACE_45_BAIL_PRICE','0.72')}",
+        f"🛡 Bail price     : {e('PLACE_45_BAIL_PRICE','0.68')}",
         f"📡 Bail BTC %     : {e('PLACE_45_BAIL_BTC_PCT','0.5')} %",
         f"📊 Min bail bid   : {e('PLACE_45_MIN_BAIL_BID','0.04')}",
         f"🔄 Redeem int.    : {e('PLACE_45_REDEEM_INTERVAL_SECONDS','60')} s",
@@ -664,8 +664,8 @@ def get_place_45_5m_params() -> str:
         f"💰 Kelly fraction : {e('PLACE_45_5M_KELLY_FRACTION','0.07')}",
         f"📈 Max mercados   : {e('PLACE_45_5M_MAX_MARKETS_EXPOSURE','3')}",
         f"🎯 Precio entrada : 0.45",
-        f"🛡 Bail price     : {e('PLACE_45_5M_BAIL_PRICE','0.72')}",
-        f"📡 Bail BTC %     : {e('PLACE_45_5M_BAIL_BTC_PCT','0.5')} %",
+        f"🛡 Bail price     : {e('PLACE_45_5M_BAIL_PRICE','0.68')}",
+        f"📡 Bail BTC %     : {e('PLACE_45_5M_BAIL_BTC_PCT','0.35')} %",
         f"📊 Min bail bid   : {e('PLACE_45_5M_MIN_BAIL_BID','0.04')}",
         f"🔄 Redeem int.    : {e('PLACE_45_5M_REDEEM_INTERVAL_SECONDS','30')} s",
         f"⏱ Loop interval  : {e('PLACE_45_5M_LOOP_INTERVAL_SECONDS','0.25')} s",
@@ -721,7 +721,7 @@ def calibration_keyboard():
 
 def build_calibration_text() -> str:
     kelly   = os.getenv("PLACE_45_KELLY_FRACTION",      "0.13")
-    bail    = os.getenv("PLACE_45_BAIL_PRICE",           "0.72")
+    bail    = os.getenv("PLACE_45_BAIL_PRICE",           "0.68")
     p_fill  = os.getenv("PLACE_45_P_BOTH_FILL_MODEL",   "0.82")
     kelly5m = os.getenv("PLACE_45_5M_KELLY_FRACTION",   "0.07")
     lines = [
@@ -1314,7 +1314,7 @@ async def button(update, context):
 
     async def _run_backtest_and_respond(script_path: str, args: list, days: str, label: str):
         kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.13")
-        bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.72")
+        bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.68")
         cmd_preview = f"`backtest_kelly.py --days {days} --sims 5000 --kelly {kelly} --bail-price {bail}`"
         await query.edit_message_text(
             text=(
@@ -1463,7 +1463,7 @@ async def button(update, context):
         days_map = {"calib_bt_30d": ("30", "mensual"), "calib_bt_14d": ("14", "post-cambio"), "calib_bt_7d": ("7", "post-bail")}
         days, label = days_map[data]
         kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.13")
-        bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.72")
+        bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.68")
         backtest_script = os.path.join(PROJECT_ROOT, "scripts", "backtest_kelly.py")
         args  = ["--days", days, "--sims", "5000", "--kelly", kelly, "--bail-price", bail]
         await _run_backtest_and_respond(backtest_script, args, days, label)

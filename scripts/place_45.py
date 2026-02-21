@@ -966,8 +966,9 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                 info["redeemed"] = True
                 continue
 
-            # --- Fill classification (solo si no fue un bail-out previo) ---
-            if not info.get("bailed"):
+            # --- Fill classification (una sola vez — fill_classified evita doble conteo) ---
+            if not info.get("bailed") and not info.get("fill_classified"):
+                info["fill_classified"] = True
                 if up_bal > 0 and dn_bal > 0:
                     SESSION_STATS["pairs_both_filled"] += 1
                     log.info(" [FILL] PAR COMPLETO — UP=%.1f DN=%.1f → par llenado (%s)",
@@ -1062,6 +1063,16 @@ async def try_redeem_all(client, relayer, past_markets: dict):
         if up_bal <= 0 and dn_bal <= 0:
             info["redeemed"] = True
             continue
+
+        # fill_classified evita doble conteo si el redeem falla y se reintenta
+        if not info.get("bailed") and not info.get("fill_classified"):
+            info["fill_classified"] = True
+            if up_bal > 0 and dn_bal > 0:
+                SESSION_STATS["pairs_both_filled"] += 1
+                log.debug("[FILL_BOTH] ts=%d up=%.1f dn=%.1f", ts, up_bal, dn_bal)
+            else:
+                SESSION_STATS["pairs_one_filled"] += 1
+                log.debug("[FILL_ONE] ts=%d filled=%s bal=%.1f", ts, "UP" if up_bal > 0 else "DN", max(up_bal, dn_bal))
 
         winning_shares = max(up_bal, dn_bal)
         cost_est = (up_bal + dn_bal) * PRICE
