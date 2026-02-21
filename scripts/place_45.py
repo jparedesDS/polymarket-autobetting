@@ -188,8 +188,12 @@ GAMMA_HTTP_TIMEOUT = max(5, min(30, int(os.getenv("PLACE_45_GAMMA_HTTP_TIMEOUT",
 # Si el relayer devuelve 429 (límite diario), próximo ciclo redeem on-chain; no volver a relayer hasta pasado este cooldown.
 AUTO_ONCHAIN_ON_429 = os.getenv("PLACE_45_AUTO_ONCHAIN_ON_429", "true").strip().lower() in ("true", "1", "yes")
 REDEEM_ONCHAIN_COOLDOWN_SECONDS = max(0, int(os.getenv("PLACE_45_REDEEM_ONCHAIN_COOLDOWN_SECONDS", "3600") or 3600))  # 1 h por defecto
+# Fallos consecutivos del relayer (cualquier error) antes de saltar a on-chain.
+# 0 = desactivado. 3 = tras 3 fallos seguidos → on-chain automático.
+REDEEM_FAILURES_BEFORE_ONCHAIN = max(0, int(os.getenv("PLACE_45_REDEEM_FAILURES_BEFORE_ONCHAIN", "3") or 3))
 _use_onchain_next_redeem_pass = False
 _onchain_until_ts = 0.0  # no intentar relayer hasta que time.time() > este valor
+_relayer_consecutive_failures = 0  # reset en cada redeem exitoso
 # Reserva mínima en CLOB: no colocar órdenes si el balance quedaría por debajo ($50 por defecto).
 MIN_WALLET_RESERVE = max(1.0, min(1000.0, float(os.getenv("PLACE_45_MIN_WALLET_RESERVE", "50") or 50)))
 PAUSE_FILE = os.path.join(PROJECT_ROOT, "data", "pause_place_45.txt")
@@ -952,8 +956,8 @@ async def check_token_balance(client, token_id: str) -> float:
 
 
 async def try_redeem_all(client, relayer, past_markets: dict):
-    """Redeem: relayer por defecto; si 429, on-chain y no relayer hasta pasado REDEEM_ONCHAIN_COOLDOWN (1 h)."""
-    global _use_onchain_next_redeem_pass, _onchain_until_ts
+    """Redeem: relayer por defecto; si 429 o N fallos consecutivos, on-chain automático."""
+    global _use_onchain_next_redeem_pass, _onchain_until_ts, _relayer_consecutive_failures
 
     now_ts = time.time()
     if _use_onchain_next_redeem_pass or now_ts < _onchain_until_ts:
@@ -1123,6 +1127,7 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             info.pop("pending_tx_id", None)
             redeemed.append(ts)
             redeemed_this_run += 1
+            _relayer_consecutive_failures = 0  # reset en éxito
             log.info(" %s[REDEEM]%s gain=$%.2f | total est=$%.2f (1 tx)", C.REDEEM, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
         elif new_tx_id:
             # Timeout: la tx está en vuelo — guardar ID para verificar en el próximo ciclo sin re-enviar
@@ -1131,11 +1136,25 @@ async def try_redeem_all(client, relayer, past_markets: dict):
         else:
             info.pop("pending_tx_id", None)
             SESSION_STATS["redeem_failed"] += 1
+            _relayer_consecutive_failures += 1
             if err_code == "429" and AUTO_ONCHAIN_ON_429:
                 _use_onchain_next_redeem_pass = True
+                _relayer_consecutive_failures = 0
                 log.warning(" [REDEEM] Relayer límite diario (429) — próximo ciclo redeem on-chain")
+            elif (REDEEM_FAILURES_BEFORE_ONCHAIN > 0
+                  and _relayer_consecutive_failures >= REDEEM_FAILURES_BEFORE_ONCHAIN
+                  and AUTO_ONCHAIN_ON_429):
+                _use_onchain_next_redeem_pass = True
+                _relayer_consecutive_failures = 0
+                log.warning(
+                    " [REDEEM] %d fallos consecutivos relayer — cambiando a on-chain (cooldown %ds)",
+                    REDEEM_FAILURES_BEFORE_ONCHAIN, REDEEM_ONCHAIN_COOLDOWN_SECONDS,
+                )
+                _alert(f"⚠️ [15m] Relayer falló {REDEEM_FAILURES_BEFORE_ONCHAIN}x seguidas — redeem on-chain activado", "warn", "place_45")
             else:
-                log.info(" %s[REDEEM]%s failed (1 tx)", C.REDEEM, C.X)
+                log.warning(" [REDEEM] fallo relayer (%d/%d consecutivos)",
+                            _relayer_consecutive_failures,
+                            REDEEM_FAILURES_BEFORE_ONCHAIN if REDEEM_FAILURES_BEFORE_ONCHAIN else 0)
         if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
             await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
 
