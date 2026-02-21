@@ -1140,15 +1140,21 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
             slot = _short_market_title(m["title"])
             _bl(f"   {C.Y}{slot:<18}{C.X}  {m['shares']:>6.0f}  ${m['value']:>7.2f}")
 
-    # ── ERRORES NUEVOS ──────────────────────────────────────────────────────
+    # ── ERRORES NUEVOS (agrupados, sin spam) ────────────────────────────────
     all_errors  = SESSION_STATS.get("errors", [])
     new_errors  = all_errors[_last_summary_error_count:]
     _last_summary_error_count = len(all_errors)
     if new_errors:
-        _sect("Errores recientes")
-        for err in new_errors[-3:]:
-            msg = (err.get("error") or err.get("hint") or err.get("side") or "?")[:_BOX_W - 6]
-            _bl(f"  {C.R}⚠ {msg}{C.X}")
+        # Agrupar por mensaje (primeros 55 chars) y contar repeticiones
+        _err_counts: dict[str, int] = {}
+        for _e in new_errors:
+            _key = ((_e.get("error") or _e.get("hint") or _e.get("side") or "?")[:55]).strip()
+            _err_counts[_key] = _err_counts.get(_key, 0) + 1
+        # Mostrar máx 3 tipos distintos en una línea cada uno
+        _sect("Errores")
+        for _msg, _cnt in list(_err_counts.items())[:3]:
+            _cnt_s = f" {C.Y}(x{_cnt}){C.X}" if _cnt > 1 else ""
+            _bl(f"  {C.R}⚠{C.X} {_msg}{_cnt_s}")
 
     # ── PIE ─────────────────────────────────────────────────────────────────
     _sect()
