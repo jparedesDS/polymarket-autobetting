@@ -1607,7 +1607,19 @@ def main():
                     pass
 
         if _alert_chat_ids:
-            _LEVEL_EMOJI = {"info": "ℹ️", "warn": "⚠️", "error": "🔴", "critical": "🚨"}
+            _LEVEL_EMOJI = {"info": "ℹ️", "warn": "⚠️", "error": "🔴", "critical": "🚨", "gain": "💰"}
+
+            def _format_alert(entry: dict) -> str:
+                level = entry.get("level", "info")
+                msg = entry.get("msg", "")
+                if level == "error":
+                    return _tg_safe(f"🚨 ERROR [5m]\n\n{msg}")
+                if level == "critical":
+                    return _tg_safe(f"🚨🚨 CRÍTICO [5m]\n\n{msg}")
+                if level == "gain":
+                    return _tg_safe(f"💰 {msg}")
+                emoji = _LEVEL_EMOJI.get(level, "ℹ️")
+                return _tg_safe(f"{emoji} {msg}")
 
             async def _send_pending_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
                 from src.utils.alerts import read_pending_alerts
@@ -1617,8 +1629,7 @@ def main():
                     log.warning("Alert poller: %d alertas pendientes, enviando las primeras 15", len(pending))
                     pending = pending[:15]
                 for entry in pending:
-                    emoji = _LEVEL_EMOJI.get(entry.get("level", "info"), "ℹ️")
-                    text = _tg_safe(f"{emoji} {entry.get('msg', '')}")
+                    text = _format_alert(entry)
                     for cid in _alert_chat_ids:
                         try:
                             await context.bot.send_message(chat_id=cid, text=text)

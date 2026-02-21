@@ -1104,12 +1104,19 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
                     redeemed_this_run += 1
                     gas_str = f" gas {gas_pol:.4f} POL" if gas_pol else ""
                     log.info(" %s[REDEEM on-chain]%s gain=$%.2f%s (1 tx)", C.C, C.X, gain_est, gas_str)
+                    _tot = SESSION_STATS["total_gain_estimate"]
+                    _roi = (100.0 * _tot / _session_start_bal) if _session_start_bal > 0 else 0.0
+                    _alert(
+                        f"✅ Redeem +${gain_est:.2f} | Sesión: +${_tot:.2f} (ROI +{_roi:.1f}%)",
+                        "gain", "place_45_5m",
+                    )
                 else:
                     SESSION_STATS["redeem_failed"] += 1
                     log.warning(" [REDEEM] On-chain falló para este mercado")
             except Exception as e:
                 SESSION_STATS["redeem_failed"] += 1
                 log.warning(" [REDEEM] On-chain error: %s", e)
+                _alert(f"Redeem on-chain falló: {str(e)[:120]}", "error", "place_45_5m")
             if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
                 await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
         if redeemed:
@@ -1196,6 +1203,12 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
             redeemed_this_run += 1
             _relayer_consecutive_failures = 0  # reset en éxito
             log.info(" %s[REDEEM OK]%s gain=$%.2f | total est=$%.2f", C.C, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
+            _tot = SESSION_STATS["total_gain_estimate"]
+            _roi = (100.0 * _tot / _session_start_bal) if _session_start_bal > 0 else 0.0
+            _alert(
+                f"✅ Redeem +${gain_est:.2f} | Sesión: +${_tot:.2f} (ROI +{_roi:.1f}%)",
+                "gain", "place_45_5m",
+            )
         elif new_tx_id:
             info["pending_tx_id"] = new_tx_id
             log.debug("[REDEEM] tx pendiente guardado: %s", new_tx_id[:20])

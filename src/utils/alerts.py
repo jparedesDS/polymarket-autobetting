@@ -8,7 +8,7 @@ Uso en un bot:
     from src.utils.alerts import push_alert
     push_alert("⚠️ Bail-out: UP vendido por $2.50 (3 consecutivos)", level="warn", source="place_45")
 
-Niveles: "info", "warn", "error", "critical"
+Niveles: "info", "warn", "error", "critical", "gain"
 """
 
 import json

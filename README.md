@@ -2,6 +2,8 @@
 
 Bot de trading automático para mercados de predicción BTC en Polymarket. Opera en mercados **UP/DOWN de 15 y 5 minutos** con estrategia maker a 45c, bail-out multicapa y auto-redeem gasless.
 
+**Modo recomendado:** un solo bot (**5m**, `place_45_5m.py`) con todo el bankroll: mejor fill rate, ROI de sesión en consola y Telegram, alertas de errores y ganancias por Telegram.
+
 ---
 
 ## Índice
@@ -13,12 +15,13 @@ Bot de trading automático para mercados de predicción BTC en Polymarket. Opera
 5. [Requisitos e instalación](#requisitos-e-instalación)
 6. [Configuración (.env)](#configuración-env)
 7. [Ejecución](#ejecución)
-8. [Bot Telegram — menús y calibración](#bot-telegram--menús-y-calibración)
-9. [Backtesting y recalibración](#backtesting-y-recalibración)
-10. [Estructura del proyecto](#estructura-del-proyecto)
-11. [Logs y métricas](#logs-y-métricas)
-12. [Redeem gasless y fallback on-chain](#redeem-gasless-y-fallback-on-chain)
-13. [Configuración completa (.env)](#configuración-completa-env)
+8. [Bot Telegram — menús, ROI sesión y alertas](#bot-telegram--menús-roi-sesión-y-alertas)
+9. [Rendimiento y optimizaciones (5m)](#rendimiento-y-optimizaciones-5m)
+10. [Backtesting y recalibración](#backtesting-y-recalibración)
+11. [Estructura del proyecto](#estructura-del-proyecto)
+12. [Logs y métricas](#logs-y-métricas)
+13. [Redeem gasless y fallback on-chain](#redeem-gasless-y-fallback-on-chain)
+14. [Configuración completa (.env)](#configuración-completa-env)
 
 ---
 
@@ -270,26 +273,55 @@ python scripts/report_ganancias.py     # Reporte P&L estimado desde trades CLOB
 
 ---
 
-## Bot Telegram — menús y calibración
+## Bot Telegram — menús, ROI sesión y alertas
 
 El bot de Telegram ofrece un dashboard completo con los siguientes menús:
 
 | Botón | Función |
 |-------|---------|
-| **Summary** | Dashboard: balance, rendimiento, posiciones abiertas |
+| **Summary** | Dashboard: balance (USDC.e, **CLOB**, posiciones, POL), **ROI de sesión** (desde arranque del bot), ROI 24h y desde baseline |
 | **Pos** | Posiciones por mercado con hora (ej. `1:45PM–2:00PM`) y badge `·15m`/`·5m` |
-| **Bots** | Control de place_45/copy_trader: Restart, Pause/Resume, Parameters |
+| **Bots** | Control de place_45/place_45_5m/copy_trader: Restart, Pause/Resume, Parameters |
 | **Redeem all** | Forzar redeem inmediato de todas las posiciones redeemables |
 | **⚙️ Calibration** | Guía de recalibración + acciones de backtest |
+
+### ROI de sesión
+
+- **Consola:** el bot muestra en cada ciclo el ROI desde el balance CLOB al arrancar (`▲+X.X%` y `+$Y.YY` estimado de redeems).
+- **Telegram:** en Summary aparece la línea *Esta sesión* con P&L y % desde el inicio. Si el bot escribe `data/session_5m.json`, Telegram usa esos datos; si no, rastrea el PID del bot y guarda el balance CLOB al detectar reinicio (`data/tg_session_5m.json`).
+
+### Alertas push (errores y ganancias)
+
+Si defines **`TELEGRAM_ALLOWED_CHAT_IDS`** en `.env` (uno o más IDs separados por coma), recibes en ese chat:
+
+| Tipo | Formato | Cuándo |
+|------|---------|--------|
+| **Error** | `🚨 ERROR [5m]` + mensaje | Bail-out fallido, redeem on-chain fallido, errores graves |
+| **Crítico** | `🚨🚨 CRÍTICO [5m]` + mensaje | Stop-loss de sesión, etc. |
+| **Ganancia** | `💰 ✅ Redeem +$X.XX \| Sesión: +$Y.YY (ROI +Z.Z%)` | Cada redeem exitoso (relayer u on-chain) |
+
+Las alertas se leen de `data/bot_alerts.jsonl` cada 15 s. Sin `TELEGRAM_ALLOWED_CHAT_IDS` no se envía ninguna alerta push.
 
 ### Menú Calibración
 
 Muestra los valores actuales de Kelly, bail-price y fill rate del modelo. Botones:
 
-- **Fill Stats (log)** — Lee `place_45.log` y muestra fill stats recientes (mercados entrados, pares completos, single-leg, bail-outs, p_fill real vs modelo)
-- **Backtest 30d** — `backtest_kelly.py --days 30 --sims 10000 --kelly 0.13 --bail-price 0.72`
-- **Backtest 14d** — Para usar tras cambios en Polymarket
-- **Backtest 7d** — Para usar tras racha mala (>3 bails)
+- **Fill Stats (log)** — Lee el log del bot y muestra fill stats recientes (mercados entrados, pares completos, single-leg, bail-outs, p_fill real vs modelo)
+- **Backtest 30d / 14d / 7d** — Ejecuta `backtest_kelly.py` con los días indicados
+
+---
+
+## Rendimiento y optimizaciones (5m)
+
+Orientado a **un solo bot 5m** en ejecución:
+
+- **Cachés TTL:** `get_orders` 3 s (evita decenas de llamadas por ciclo), `check_token_balance` 6 s. Balance CLOB 8 s.
+- **Pre-suscripción WS:** mercados que abren en &gt;2 min solo suscriben tokens al WebSocket y no hacen checks de API hasta que se acercan (menos carga y depth listo al abrir).
+- **Limpieza WebSocket:** cada ~20 s se llama `cleanup_tokens()` con los tokens de mercados activos para evitar acumulación de memoria (antes: &gt;700 tokens tras 12 h).
+- **Gamma API:** un reintento automático en timeout o 5xx antes de dar el mercado por no disponible.
+- **Kelly desde CLOB:** al arranque y tras cada pasada de redeem exitosa se recalcula el presupuesto por mercado desde el balance CLOB (no MetaMask). Cap opcional por mercado: `PLACE_45_5M_MAX_BUDGET_PER_MARKET` (0 = sin cap).
+- **Redeem on-chain:** nonce se obtiene y firma de nuevo en cada intento de RPC para evitar "nonce too low". Tras N fallos del relayer (p. ej. 429), paso a on-chain con cooldown configurable (p. ej. 12 h).
+- **Evitar carreras:** `get_orders` y `get_collateral_balance_allowance` se ejecutan en secuencia para no compartir el mismo cliente SDK en paralelo (evita "deque mutated during iteration").
 
 ---
 
@@ -349,6 +381,7 @@ poly-autobetting/
 │   ├── MERCADOS_BTC_Y_LATENCIA.md  # Estructura de mercados BTC, latencia
 │   ├── TELEGRAM_BOT.md        # Configuración y uso del bot Telegram
 │   └── MINIMUM_REQUIREMENTS.md
+├── data/                      # session_5m.json (bot), tg_session_5m.json (Telegram), bot_alerts.jsonl (alertas)
 ├── logs/                      # Logs diarios (bot_YYYYMMDD.log, telegram_bot.log)
 ├── .env                       # Credenciales y configuración (no subir a git)
 ├── .env.example               # Plantilla
@@ -373,13 +406,10 @@ poly-autobetting/
 ### Resumen de sesión (cada N ciclos)
 
 El bot imprime automáticamente un resumen con:
-- Órdenes colocadas, órdenes fallidas
-- `markets_entered` — mercados donde se colocó ≥1 orden
-- `pairs_both_filled` — UP+DN ambos presentes al redeem (+11% ROI)
-- `pairs_one_filled` — solo una leg (single-leg fill)
-- `bail_outs` — bail-outs activados (BAIL-BTC o BAIL-OUT)
+- **ROI de sesión:** P&L y % desde el balance CLOB al arrancar (*Esta sesión*), no desde un baseline histórico.
+- Órdenes colocadas, órdenes fallidas, `markets_entered`, `pairs_both_filled`, `pairs_one_filled`, `bail_outs`
 - `p_fill_real` — fill rate real de la sesión
-- `PLACE_45_P_BOTH_FILL_MODEL` — fill rate esperado del modelo (para comparar)
+- Est. redeems — ganancia estimada acumulada de redeems
 
 ### Señales de diagnóstico importantes
 
@@ -399,10 +429,11 @@ El bot imprime automáticamente un resumen con:
 
 El bot redime posiciones ganadoras vía el **Builder Relayer** de Polymarket (sin gas).
 
-- **Límites:** 25 req/min y cuota diaria (varía por tier)
+- **Límites:** 25 req/min y cuota diaria (p. ej. 100 tx/día en cuentas Unverified)
 - **Timeout:** 60 s por transacción (el relayer confirma en blockchain)
-- **Anti-duplicados:** si una tx está pendiente se guarda `pending_tx_id` y solo se comprueba su estado, nunca se envía de nuevo
-- **Fallback:** si el relayer da 429 varias veces → `redeem_manual_onchain.py --all` (paga gas en POL)
+- **Anti-duplicados:** si una tx está pendiente se guarda `pending_tx_id` y solo se comprueba su estado
+- **Fallback automático:** si el relayer devuelve 429 o tras **N fallos consecutivos** (`PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN=1`), el bot pasa a redeem **on-chain** (pagas gas POL). Tras activarse, un cooldown (`PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS=43200` = 12 h) evita volver al relayer hasta que la cuota se renueve.
+- **On-chain:** el script de redeem on-chain obtiene un **nonce nuevo por cada intento de RPC** y re-firma la tx, evitando el error "nonce too low" al probar varios nodos.
 
 Ver [docs/REDEEM_RELAYER.md](docs/REDEEM_RELAYER.md) y [docs/EVITAR_429_RELAYER.md](docs/EVITAR_429_RELAYER.md).
 
@@ -432,17 +463,26 @@ PLACE_45_MIN_BAIL_BID=0.04           # advertencia bail tardío (bid < 4c)
 # ── Fill rate modelo (para dashboard) ────────────────────────────────
 PLACE_45_P_BOTH_FILL_MODEL=0.82      # referencia backtest (volumen medio)
 
-# ── Kelly (place_45_5m) ───────────────────────────────────────────────
+# ── Kelly (place_45_5m, modo solo) ─────────────────────────────────────
 PLACE_45_5M_KELLY_ENABLED=true
-PLACE_45_5M_KELLY_FRACTION=0.07      # menor que 15m (menor fill rate)
+PLACE_45_5M_KELLY_FRACTION=0.09      # 4 mercados × 9% = 36% exposición máx
+PLACE_45_5M_MAX_MARKETS=4            # mercados simultáneos 5m
+PLACE_45_5M_MAX_BUDGET_PER_MARKET=0  # 0 = sin cap (Kelly libre); ej. 50 = máx $50/market
+PLACE_45_5M_SESSION_STOP_LOSS_PCT=-18  # alerta si balance sesión cae >18%
 
 # ── Velocidad y tiempos ───────────────────────────────────────────────
 PLACE_45_LOOP_INTERVAL_SECONDS=0.25
 PLACE_45_REDEEM_INTERVAL_SECONDS=60
 PLACE_45_5M_LOOP_INTERVAL_SECONDS=0.25
+PLACE_45_5M_REDEEM_INTERVAL_SECONDS=30
 
-# ── Relayer ───────────────────────────────────────────────────────────
-RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS=3  # evitar 429 (25 req/min)
+# ── Relayer y fallback on-chain ───────────────────────────────────────
+RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS=3
+PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN=1   # 1 fallo → on-chain (cuota 100 tx/día)
+PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS=43200  # 12 h antes de probar relayer de nuevo
+
+# ── Telegram alertas ─────────────────────────────────────────────────
+TELEGRAM_ALLOWED_CHAT_IDS=123456789  # IDs de chat para recibir alertas (errores + ganancias)
 ```
 
 ---
