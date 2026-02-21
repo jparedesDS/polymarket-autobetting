@@ -369,15 +369,15 @@ def _market_label_from_title(title: str, slug: str = "") -> str:
 
 
 async def build_dashboard_text_async() -> str:
-    """Dashboard: title, wallet, USDC.e, POL, positions summary."""
+    """Dashboard por secciones: Balance · Rendimiento · Posiciones."""
     wallet = get_wallet_address()
     eoa = get_eoa_address()
     metamask_wallet = eoa if eoa else wallet
     usdc = get_usdc_balance(metamask_wallet)
-    pol = get_pol_balance(metamask_wallet)
+    pol  = get_pol_balance(metamask_wallet)
     positions = await fetch_positions(wallet)
 
-    total_size = sum(_safe_float(p.get("size")) for p in positions)
+    # ── Cálculos de valor ─────────────────────────────────────────────────────
     total_value = 0.0
     for p in positions:
         v = _safe_float(p.get("currentValue"))
@@ -385,78 +385,120 @@ async def build_dashboard_text_async() -> str:
             v = _safe_float(p.get("size")) * _safe_float(p.get("avgPrice"), 0.5)
         total_value += v
 
-    baseline_24h = _ensure_roi_baseline_24h(total_value)
-    roi_24h_pct = None
-    if baseline_24h is not None and baseline_24h > 0 and total_value >= 0:
-        roi_24h_pct = 100.0 * (total_value - baseline_24h) / baseline_24h
-
-    # Balance total = USDC.e + valor posiciones (todo lo que hay en MetaMask que trackeamos)
     total_balance_usd = (usdc + total_value) if usdc >= 0 else total_value
 
-    # ROI general: baseline fijo (config arriba)
-    roi_general_pct = None
+    baseline_24h = _ensure_roi_baseline_24h(total_value)
+    roi_24h_pct  = None
+    if baseline_24h and baseline_24h > 0 and total_value >= 0:
+        roi_24h_pct = 100.0 * (total_value - baseline_24h) / baseline_24h
+
+    roi_general_pct  = None
+    roi_general_pnl  = None
     if total_balance_usd >= 0 and ROI_GENERAL_BASELINE_USD > 0:
-        roi_general_pct = 100.0 * (total_balance_usd - ROI_GENERAL_BASELINE_USD) / ROI_GENERAL_BASELINE_USD
+        roi_general_pnl = total_balance_usd - ROI_GENERAL_BASELINE_USD
+        roi_general_pct = 100.0 * roi_general_pnl / ROI_GENERAL_BASELINE_USD
 
-    now_madrid  = _now_madrid()
-    date_str    = now_madrid.strftime("%d %b %Y")
-    time_str    = now_madrid.strftime("%H:%M:%S")
+    now_madrid = _now_madrid()
+    date_str   = now_madrid.strftime("%d %b %Y")
+    time_str   = now_madrid.strftime("%H:%M")
 
-    wallet_short = f"`{wallet[:8]}…{wallet[-6:]}`" if wallet and len(wallet) > 18 else f"`{wallet}`" if wallet else "—"
-    usdc_str  = f"${usdc:,.2f}"  if usdc >= 0 else "—"
-    pol_str   = f"{pol:.4f} POL" if pol  >= 0 else "—"
+    wallet_short = (f"`{wallet[:8]}…{wallet[-6:]}`"
+                    if wallet and len(wallet) > 18 else f"`{wallet}`" if wallet else "—")
+
+    usdc_str  = f"${usdc:,.2f}"              if usdc >= 0 else "—"
+    pol_str   = f"{pol:.4f} POL"             if pol  >= 0 else "—"
     pos_val_s = f"${total_value:,.2f}"
-    total_s   = f"${total_balance_usd:,.2f}" if usdc >= 0 else pos_val_s
+    total_s   = (f"${total_balance_usd:,.2f}" if usdc >= 0 else pos_val_s)
 
-    # ─── ROI strings ──────────────────────────────────────────────────────────
-    def _roi_line(pct: float | None, label: str) -> str:
-        if pct is None:
-            return ""
-        arrow = "▲" if pct >= 0 else "▼"
-        sign  = "+" if pct >= 0 else ""
-        return f"  {arrow} {label:<14} *{sign}{pct:.2f}%*"
+    DIV = "━━━━━━━━━━━━━━━━━━━━━━━"
+    sep = "─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─"
 
-    roi_24h_line  = _roi_line(roi_24h_pct,     "Hoy (24h)")
-    roi_gen_line  = _roi_line(roi_general_pct, f"Desde {ROI_GENERAL_DATE_LABEL}")
-
-    # ─── Ensamblado ───────────────────────────────────────────────────────────
-    DIV  = "━━━━━━━━━━━━━━━━━━━━━━━"
-    div2 = "─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─"
-
+    # ── CABECERA ──────────────────────────────────────────────────────────────
     lines = [
         f"{E['chart']} **Dashboard**",
         f"_{_escape_md(date_str)} · {time_str} Madrid_",
-        "",
         f"{E['wallet']} {wallet_short}",
         "",
-        DIV,
-        f"  {E['money']} **Balance**",
-        f"  USDC.e        {_escape_md(usdc_str)}",
-        f"  Posiciones    {_escape_md(pos_val_s)}",
-        f"  {E['gas']} POL (gas)   {_escape_md(pol_str)}",
-        f"  {div2}",
-        f"  🏦 **Total        {_escape_md(total_s)}**",
-        "",
     ]
 
-    if roi_24h_line or roi_gen_line:
-        lines += [
-            DIV,
-            f"  {E['market']} **Rendimiento**",
-        ]
-        if roi_24h_line:
-            lines.append(roi_24h_line)
-        if roi_gen_line:
-            lines.append(roi_gen_line)
-        lines.append("")
-
+    # ── BALANCE ───────────────────────────────────────────────────────────────
     lines += [
         DIV,
-        f"  {E['pos']} **Posiciones abiertas**",
-        f"  {len(positions)} pos  ·  ~{total_size:.0f} sh  ·  {_escape_md(pos_val_s)}",
+        f"{E['money']} **Balance**",
+        f"  USDC\\.e        {_escape_md(usdc_str)}",
+        f"  Posiciones     {_escape_md(pos_val_s)}  _({len(positions)} pos)_",
+        f"  {E['gas']} POL \\(gas\\)  {_escape_md(pol_str)}",
+        f"  {sep}",
+        f"  🏦 **Total      {_escape_md(total_s)}**",
         "",
-        f"{E['refresh']} _Actualizado {time_str}_",
     ]
+
+    # ── RENDIMIENTO ───────────────────────────────────────────────────────────
+    roi_lines = []
+    if roi_24h_pct is not None:
+        arr  = "▲" if roi_24h_pct >= 0 else "▼"
+        sign = "+" if roi_24h_pct >= 0 else ""
+        roi_lines.append(f"  {arr} Hoy \\(24h\\)         *{sign}{roi_24h_pct:.2f}%*")
+    if roi_general_pct is not None and roi_general_pnl is not None:
+        arr   = "▲" if roi_general_pct >= 0 else "▼"
+        sign  = "+" if roi_general_pct >= 0 else ""
+        pnl_s = f"{sign}${roi_general_pnl:.2f}"
+        roi_lines.append(
+            f"  {arr} Desde {_escape_md(ROI_GENERAL_DATE_LABEL)}   "
+            f"*{_escape_md(pnl_s)}*  _\\({sign}{roi_general_pct:.1f}%\\)_"
+        )
+    if roi_lines:
+        lines += [DIV, f"{E['market']} **Rendimiento**"] + roi_lines + [""]
+
+    # ── POSICIONES ABIERTAS ───────────────────────────────────────────────────
+    groups     = _group_positions_by_market(positions)
+    group_data = []
+    total_all  = 0.0
+    for title, slug, group in groups:
+        label       = _market_label_from_title(title, slug)
+        total_mkt   = 0.0
+        total_cost  = 0.0
+        legs        = []
+        for p, _ in group:
+            v = _safe_float(p.get("currentValue"))
+            if v <= 0:
+                v = _safe_float(p.get("size")) * _safe_float(p.get("avgPrice"), 0.5)
+            pnl = _safe_float(p.get("cashPnl"))
+            total_mkt  += v
+            total_cost += v - pnl
+            size    = _safe_float(p.get("size"), 0)
+            outcome = (p.get("outcome") or p.get("side") or "?").upper()[:2]
+            avg     = _safe_float(p.get("avgPrice"))
+            avg_s   = f"@{avg:.2f}" if avg > 0 else ""
+            legs.append(f"{outcome} {size:.0f}{avg_s}")
+        roi_pct = (100.0 * (total_mkt - total_cost) / total_cost) if total_cost > 0 else 0.0
+        total_all += total_mkt
+        group_data.append((label, total_mkt, roi_pct, legs))
+
+    if group_data:
+        lines += [
+            DIV,
+            f"{E['pos']} **Posiciones abiertas** · {len(group_data)} mercados · ${total_all:,.2f}",
+        ]
+        for label, val, roi, legs in group_data:
+            emoji   = E["profit_up"] if roi >= 0 else E["profit_dn"]
+            sign    = "+" if roi >= 0 else ""
+            val_s   = f"${val:,.2f}"
+            roi_s   = f"{sign}{roi:.1f}%"
+            leg_str = "  ·  ".join(legs)
+            lines.append(f"{emoji}  *{_escape_md(label)}*   {_escape_md(val_s)}  _\\({roi_s}\\)_")
+            lines.append(f"     _{leg_str} sh_")
+        lines.append("")
+    else:
+        lines += [
+            DIV,
+            f"{E['pos']} **Posiciones abiertas**",
+            f"  _{E['warn']} Sin posiciones abiertas_",
+            "",
+        ]
+
+    # ── PIE ───────────────────────────────────────────────────────────────────
+    lines.append(f"{E['refresh']} _Actualizado {now_madrid.strftime('%H:%M:%S')}_")
     return "\n".join(lines)
 
 
