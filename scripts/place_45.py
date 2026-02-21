@@ -146,11 +146,14 @@ BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_BAIL_PRICE", "0.68") 
 #  0.68 son escasos porque los mercados BTC raramente revierten desde 0.68).
 #  (.env: PLACE_45_BAIL_PRICE)
 
-# BAIL_BTC_PCT: umbral de movimiento BTC (%) para bail adelantado vía RTDS.
-# Si BTC se movió >=X% contra nuestra posición desde la apertura, se dispara
-# bail ANTES de que el libro de Polymarket lo refleje. 0 = desactivado.
-# Ejemplo: 0.5 → bail si BTC bajó 0.5% y tenemos UP / BTC subió 0.5% y tenemos DN.
-BAIL_BTC_PCT = float(os.getenv("PLACE_45_BAIL_BTC_PCT", "0.5") or 0.5)
+# BAIL_BTC_PCT: umbral (%) de movimiento BTC para bail adelantado vía RTDS.
+# Calibrado con dataset histórico 60d (408 mercados BTC 15m):
+#   0.30% → precision 94.7% (131 triggers, 7 false+)  ← DEFAULT ÓPTIMO
+#   0.35% → precision 94.2% (104 triggers, 6 false+)
+#   0.50% → precision 88.0% ( 50 triggers, 6 false+)
+# A 0.30% se activa 2.6x más veces con mejor precisión → más rescates.
+# (.env: PLACE_45_BAIL_BTC_PCT)
+BAIL_BTC_PCT = float(os.getenv("PLACE_45_BAIL_BTC_PCT", "0.3") or 0.3)
 GAMMA_URL = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"

@@ -329,9 +329,9 @@ def clob_window_stats(
         # Bail simulado: ¿se habría disparado el bail?
         "bail_triggered_068"   : up_crossed_068 or dn_crossed_068,
         "bail_triggered_072"   : up_crossed_072 or dn_crossed_072,
-        # ¿Falso positivo? (bail disparado pero el perdedor recuperó)
-        "bail_fp_068"          : (up_crossed_068 or dn_crossed_068) and (up_max is not None and dn_max is not None and min(up_max, dn_max) > 0.40),
-        "bail_fp_072"          : (up_crossed_072 or dn_crossed_072) and (up_max is not None and dn_max is not None and min(up_max, dn_max) > 0.40),
+        # ¿Falso positivo? (bail disparado pero el perdedor recuperó por encima de 0.40)
+        "bail_fp_068"          : (up_crossed_068 or dn_crossed_068) and (up_max is not None and dn_max is not None and float(min(up_max, dn_max)) > 0.40),
+        "bail_fp_072"          : (up_crossed_072 or dn_crossed_072) and (up_max is not None and dn_max is not None and float(min(up_max, dn_max)) > 0.40),
     }
 
 
@@ -484,16 +484,19 @@ def analyse(dataset: list[dict], interval_tag: str) -> None:
     if clob_rows:
         print(f"\n  {B}Calibración BAIL_PRICE (ask máximo del ganador):{X}")
         for threshold in [0.62, 0.65, 0.68, 0.70, 0.72, 0.75, 0.80]:
+            def _val(r: dict, key: str) -> float:
+                v = r.get(key)
+                return float(v) if v is not None else 0.0
+
             n_cross = sum(
                 1 for r in clob_rows
-                if (r["up_won"]  and r.get("clob_ask_max_up", 0) >= threshold)
-                or (not r["up_won"] and r.get("clob_ask_max_dn", 0) >= threshold)
+                if (r["up_won"]  and _val(r, "clob_ask_max_up") >= threshold)
+                or (not r["up_won"] and _val(r, "clob_ask_max_dn") >= threshold)
             )
-            # Falsos positivos: el ask cruzó el umbral pero la otra leg también (mercado revirtió)
             fp = sum(
                 1 for r in clob_rows
-                if (r["up_won"]  and r.get("clob_ask_max_up", 0) >= threshold and r.get("clob_ask_max_dn", 0) >= 0.45)
-                or (not r["up_won"] and r.get("clob_ask_max_dn", 0) >= threshold and r.get("clob_ask_max_up", 0) >= 0.45)
+                if (r["up_won"]  and _val(r, "clob_ask_max_up") >= threshold and _val(r, "clob_ask_max_dn") >= 0.45)
+                or (not r["up_won"] and _val(r, "clob_ask_max_dn") >= threshold and _val(r, "clob_ask_max_up") >= 0.45)
             )
             coverage = n_cross / len(clob_rows) * 100
             fp_rate  = fp / n_cross * 100 if n_cross else 0

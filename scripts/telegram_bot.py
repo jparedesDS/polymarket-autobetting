@@ -644,7 +644,7 @@ def get_place_45_params() -> str:
         f"📈 Max mercados   : {e('PLACE_45_MAX_MARKETS_EXPOSURE','2')}",
         f"🎯 Precio entrada : 0.45",
         f"🛡 Bail price     : {e('PLACE_45_BAIL_PRICE','0.68')}",
-        f"📡 Bail BTC %     : {e('PLACE_45_BAIL_BTC_PCT','0.5')} %",
+        f"📡 Bail BTC %     : {e('PLACE_45_BAIL_BTC_PCT','0.3')} %",
         f"📊 Min bail bid   : {e('PLACE_45_MIN_BAIL_BID','0.04')}",
         f"🔄 Redeem int.    : {e('PLACE_45_REDEEM_INTERVAL_SECONDS','60')} s",
         f"⏱ Loop interval  : {e('PLACE_45_LOOP_INTERVAL_SECONDS','0.25')} s",
