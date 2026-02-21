@@ -877,6 +877,11 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if info.get("redeemed"):
                 continue
             slug = f"btc-updown-15m-{ts}"
+            # Fallback temporal: 2 min tras el cierre esperado, forzar closed=True
+            market_end_ts = ts + 900
+            if not info.get("closed") and now_ts > market_end_ts + 120:
+                info["closed"] = True
+                log.debug("[REDEEM] Mercado %s forzado closed por tiempo (on-chain path)", slug)
             if info.get("closed") and info.get("up_token") and info.get("dn_token"):
                 mkt = info
             else:
@@ -958,6 +963,14 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             continue
 
         slug = f"btc-updown-15m-{ts}"
+
+        # Fallback temporal: si han pasado 2 min desde el cierre esperado, forzar closed=True
+        # sin depender del Gamma API (puede tardar 15-60 min en actualizarse)
+        market_end_ts = ts + 900
+        if not info.get("closed") and now_ts > market_end_ts + 120:
+            info["closed"] = True
+            log.debug("[REDEEM] Mercado %s forzado closed por tiempo (end=%d now=%d)",
+                      slug, market_end_ts, int(now_ts))
 
         # Si el WS ya marcó el mercado como cerrado (market_resolved event),
         # o una pasada anterior lo confirmó via Gamma, usamos el token cacheado

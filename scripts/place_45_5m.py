@@ -809,6 +809,10 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if info.get("redeemed"):
                 continue
             slug = f"{SLUG_PREFIX}-{ts}"
+            market_end_ts = ts + MARKET_INTERVAL
+            if not info.get("closed") and now_ts > market_end_ts + 120:
+                info["closed"] = True
+                log.debug("[REDEEM] Mercado %s forzado closed por tiempo (on-chain path)", slug)
             if info.get("closed") and info.get("up_token") and info.get("dn_token"):
                 mkt = info
             else:
@@ -872,6 +876,15 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             continue
 
         slug = f"{SLUG_PREFIX}-{ts}"
+
+        # Fallback temporal: si ya pasaron 2 min desde el cierre esperado, forzar closed=True
+        # sin depender del Gamma API (que puede tardar 15-60 min en actualizarse)
+        market_end_ts = ts + MARKET_INTERVAL
+        if not info.get("closed") and now_ts > market_end_ts + 120:
+            info["closed"] = True
+            log.debug("[REDEEM] Mercado %s forzado closed por tiempo (end=%d now=%d)",
+                      slug, market_end_ts, int(now_ts))
+
         if info.get("closed") and info.get("up_token") and info.get("dn_token"):
             mkt = info
         else:
@@ -1243,10 +1256,7 @@ async def run():
 
             secs_until = ts - now
 
-            log.info("%s%s%s", C.B, "=" * 55, C.X)
-            log.info("%s MARKET [5m]: %s%s", C.B, mkt["title"][:50], C.X)
-            log.info("%s Slug: %s | Starts in: %ds%s", C.B, slug, max(0, secs_until), C.X)
-
+            # Suscribir WS antes de los checks para recibir precios
             if not ws_feed.is_connected:
                 await ws_feed.start([mkt["up_token"], mkt["dn_token"]])
             else:
@@ -1255,13 +1265,13 @@ async def run():
             up_bal = await check_token_balance(client, mkt["up_token"])
             dn_bal = await check_token_balance(client, mkt["dn_token"])
             if up_bal > 0 or dn_bal > 0:
-                log.info(" %sAlready have position (UP=%.1f, DN=%.1f) — skipping%s", C.Y, up_bal, dn_bal, C.X)
                 placed_markets.add(ts)
                 past_markets[ts] = {
                     "redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
                     "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
                     "up_bal": -1, "dn_bal": -1,
                 }
+                log.debug(" Ya hay posición en %s (UP=%.1f DN=%.1f) — skipping", slug, up_bal, dn_bal)
                 continue
 
             try:
@@ -1271,36 +1281,35 @@ async def run():
                             if o.get("status") == "LIVE"
                             and o.get("asset_id") in market_tokens]
                 if existing:
-                    log.info(" %sThis market already has %d order(s) on book — skipping%s", C.Y, len(existing), C.X)
                     placed_markets.add(ts)
                     past_markets[ts] = {
                         "redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
                         "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
                         "up_bal": -1, "dn_bal": -1,
                     }
+                    log.debug(" Órdenes vivas en %s (%d) — skipping", slug, len(existing))
                     continue
                 live_asset_ids = {o["asset_id"] for o in live_orders
                                  if o.get("status") == "LIVE" and o.get("asset_id")}
                 markets_with_orders = len(live_asset_ids) // 2
                 if markets_with_orders >= MAX_MARKETS_EXPOSURE:
-                    log.info(" %sExposure limit (%d markets) — skipping%s", C.Y, MAX_MARKETS_EXPOSURE, C.X)
+                    # No añadir a placed_markets: queremos intentar cuando baje la exposición
+                    log.debug(" Exposure limit (%d/%d) — esperando", markets_with_orders, MAX_MARKETS_EXPOSURE)
                     continue
                 clob_bal, _ = await get_collateral_balance_allowance(client)
                 if clob_bal >= 0:
-                    # Recalcular Kelly con balance actual antes de apostar
                     _update_kelly_from_balance(clob_bal)
-                # Comprobar si hay cash suficiente para este mercado.
-                # El Kelly ya está limitado por MAX_MARKETS_EXPOSURE + BUDGET_PER_MARKET.
-                # Aquí solo comprobamos que quede un buffer mínimo absoluto de $5 tras la apuesta.
                 _cash_needed = BUDGET_PER_MARKET + 5.0
                 if clob_bal >= 0 and clob_bal < _cash_needed:
-                    log.info(
-                        " %sCash insuficiente: $%.2f < $%.2f (budget $%.2f + buffer $5)%s",
-                        C.Y, clob_bal, _cash_needed, BUDGET_PER_MARKET, C.X,
-                    )
+                    log.debug(" Cash insuficiente: $%.2f < $%.2f — esperando", clob_bal, _cash_needed)
                     continue
             except Exception:
                 pass
+
+            # --- A partir de aquí sí imprimimos la cabecera del mercado ---
+            log.info("%s%s%s", C.B, "=" * 55, C.X)
+            log.info("%s MARKET [5m]: %s%s", C.B, mkt["title"][:50], C.X)
+            log.info("%s Slug: %s | Starts in: %ds%s", C.B, slug, max(0, secs_until), C.X)
 
             # --- Depth check (Becker 2025): liquidez asimétrica → riesgo ejecución no-atómica ---
             up_depth = _ask_depth_at(ws_feed, mkt["up_token"], PRICE)
