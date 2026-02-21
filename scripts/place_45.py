@@ -124,10 +124,20 @@ SHARES_UP = max(1, int((BUDGET_PER_MARKET * PCT_UP) / PRICE))
 SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 
 # --- Kelly Criterion (tamaño de posición basado en bankroll MetaMask) ---
-# Estrategia: comprar UP+DN a 0.45 c/u → coste 0.90 por par de shares.
-# Ganador paga 1.00 → beneficio 0.10/par → ROI = 11.1% garantizado SI ambos llenan.
-# Kelly empírico (Becker dataset, Monte Carlo, CV_edge≈0.40):
-#   f* = edge / varianza → ajustado ≈ 0.10–0.15 del bankroll por mercado.
+# Calibrado con backtest Monte Carlo 10k paths, 408 mercados BTC 15m (60 días):
+#
+#   Fill rate real: 89.6%  |  E[ROI]/trade: +13.6%  |  Ventaja maker: +1.7%/trade
+#
+#   Kelly P95-drawdown < 20% (tabla MC real):
+#     fill   Kelly safe   E[ROI]
+#     55%    9%           +22% (escenario pesimista)
+#     82%   16%           +15% (escenario realista)    ← zona conservadora
+#     90%   22%           +13% (fill real)             ← máximo seguro con datos reales
+#
+#   DEFAULT = 0.15 → escenario conservador (P95 DD ~14%), subir a 0.18-0.22 si el fill
+#   se mantiene >85% en las próximas 2 semanas. NO subir directamente a 0.22 sin
+#   observar 1-2 semanas de P95 real en vivo (el MC asume bootstrap sin autocorrelación).
+#
 # KELLY_FRACTION = fracción del bankroll (MetaMask USDC.e) por mercado.
 # Con 2 mercados máx → exposición total = 2 × KELLY_FRACTION × bankroll.
 KELLY_ENABLED  = os.getenv("PLACE_45_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")

@@ -123,11 +123,23 @@ SHARES_UP = max(1, int((BUDGET_PER_MARKET * PCT_UP) / PRICE))
 SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 
 # --- Kelly Criterion ---
-# f* = KELLY_FRACTION (fracción del bankroll MetaMask por mercado).
-# Para 5m: más mercados simultáneos → usar fracción menor que 15m.
-# Recomendado: 0.05–0.08 (5–8%) con MAX_MARKETS_EXPOSURE=3 → exposición total 15–24%.
+# Calibrado con backtest Monte Carlo 10k paths, 1232 mercados BTC 5m (60 días):
+#
+#   Fill rate real: 86.7%  |  E[ROI]/trade: +14.2%  |  Ventaja maker: +1.7%/trade
+#
+#   Kelly P95-drawdown < 20% (tabla MC real):
+#     fill   Kelly safe   E[ROI]
+#     55%    9%           +22% (escenario pesimista → el 7% anterior era INFERIOR)
+#     82%   18%           +15% (escenario realista)    ← zona conservadora
+#     87%   22%           +14% (fill real)             ← máximo seguro con datos reales
+#
+#   7% era sub-óptimo incluso en el escenario pesimista.
+#   DEFAULT = 0.10 → paso conservador basado en datos (P95 DD ~9.4%). Puede subirse
+#   a 0.13–0.15 si el fill se mantiene >82% en 2 semanas. Límite con MC real: 0.22.
+#
+# Con 3 mercados máx → exposición total = 3 × KELLY_FRACTION × bankroll.
 KELLY_ENABLED  = os.getenv("PLACE_45_5M_KELLY_ENABLED",  "true").strip().lower() in ("true", "1", "yes")
-KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_5M_KELLY_FRACTION", "0.07"))))
+KELLY_FRACTION = max(0.01, min(0.50, float(os.getenv("PLACE_45_5M_KELLY_FRACTION", "0.10"))))
 BAIL_PRICE = max(0.51, min(0.95, float(os.getenv("PLACE_45_5M_BAIL_PRICE", os.getenv("PLACE_45_BAIL_PRICE", "0.68")) or 0.68)))
 # BAIL_PRICE = 0.68 (era 0.72) — razonamiento Kelly + Monte Carlo:
 # Para 5m la ventana es de solo 5 minutos, lo que amplifica el impacto de

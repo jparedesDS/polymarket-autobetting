@@ -640,7 +640,7 @@ def get_place_45_params() -> str:
     lines = [
         f"🤖 place_45  —  BTC 15 min  ⚙️",
         "",
-        f"💰 Kelly fraction : {e('PLACE_45_KELLY_FRACTION','0.13')}",
+        f"💰 Kelly fraction : {e('PLACE_45_KELLY_FRACTION','0.15')}",
         f"📈 Max mercados   : {e('PLACE_45_MAX_MARKETS_EXPOSURE','2')}",
         f"🎯 Precio entrada : 0.45",
         f"🛡 Bail price     : {e('PLACE_45_BAIL_PRICE','0.68')}",
@@ -661,7 +661,7 @@ def get_place_45_5m_params() -> str:
     lines = [
         f"🤖 place_45_5m  —  BTC 5 min  ⚙️",
         "",
-        f"💰 Kelly fraction : {e('PLACE_45_5M_KELLY_FRACTION','0.07')}",
+        f"💰 Kelly fraction : {e('PLACE_45_5M_KELLY_FRACTION','0.10')}",
         f"📈 Max mercados   : {e('PLACE_45_5M_MAX_MARKETS_EXPOSURE','3')}",
         f"🎯 Precio entrada : 0.45",
         f"🛡 Bail price     : {e('PLACE_45_5M_BAIL_PRICE','0.68')}",
@@ -720,10 +720,10 @@ def calibration_keyboard():
 
 
 def build_calibration_text() -> str:
-    kelly   = os.getenv("PLACE_45_KELLY_FRACTION",      "0.13")
+    kelly   = os.getenv("PLACE_45_KELLY_FRACTION",      "0.15")
     bail    = os.getenv("PLACE_45_BAIL_PRICE",           "0.68")
     p_fill  = os.getenv("PLACE_45_P_BOTH_FILL_MODEL",   "0.82")
-    kelly5m = os.getenv("PLACE_45_5M_KELLY_FRACTION",   "0.07")
+    kelly5m = os.getenv("PLACE_45_5M_KELLY_FRACTION",   "0.10")
     lines = [
         f"{E['settings']} **Calibration — Kelly & Fill Rate**",
         "",
@@ -1313,7 +1313,7 @@ async def button(update, context):
         return
 
     async def _run_backtest_and_respond(script_path: str, args: list, days: str, label: str):
-        kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.13")
+        kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.15")
         bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.68")
         cmd_preview = f"`backtest_kelly.py --days {days} --sims 5000 --kelly {kelly} --bail-price {bail}`"
         await query.edit_message_text(
@@ -1462,7 +1462,7 @@ async def button(update, context):
         await query.answer()
         days_map = {"calib_bt_30d": ("30", "mensual"), "calib_bt_14d": ("14", "post-cambio"), "calib_bt_7d": ("7", "post-bail")}
         days, label = days_map[data]
-        kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.13")
+        kelly = os.getenv("PLACE_45_KELLY_FRACTION", "0.15")
         bail  = os.getenv("PLACE_45_BAIL_PRICE",     "0.68")
         backtest_script = os.path.join(PROJECT_ROOT, "scripts", "backtest_kelly.py")
         args  = ["--days", days, "--sims", "5000", "--kelly", kelly, "--bail-price", bail]
