@@ -120,7 +120,12 @@ def _start_redeem_r_listener():
 # --- Config: mercados 5 min ---
 MARKET_INTERVAL = 300  # 5 min
 SLUG_PREFIX = "btc-updown-5m"
-TOTAL_BUDGET = 50
+# Presupuesto máximo por mercado (cap de seguridad sobre Kelly).
+# Con Kelly activo: BUDGET = min(KELLY_FRACTION × balance, MAX_BUDGET_PER_MARKET).
+# Default 0 = sin cap (Kelly determina el tamaño libremente).
+# Ejemplo: 50 = nunca más de $50 por mercado aunque Kelly sugiera más.
+_MAX_BUDGET_ENV = float(os.getenv("PLACE_45_5M_MAX_BUDGET_PER_MARKET", "0") or 0)
+TOTAL_BUDGET = _MAX_BUDGET_ENV if _MAX_BUDGET_ENV > 0 else 10_000  # 10k = efectivamente sin cap
 RESERVE_PCT = 0.20
 MAX_MARKETS_EXPOSURE = max(1, int(os.getenv("PLACE_45_5M_MAX_MARKETS", "3") or 3))  # mercados simultáneos (resuelven en 5 min)
 PCT_UP = 0.50
@@ -1451,13 +1456,14 @@ async def run():
         _write_session_data(clob_bal)
         log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
         if KELLY_ENABLED and clob_bal > 0:
-            kelly_reserve_pct = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
-            MIN_WALLET_RESERVE = max(5.0, round(clob_bal * kelly_reserve_pct, 2))
+            # Recalcular Kelly con el balance CLOB real (no MetaMask que puede ser $0
+            # si todo el capital está depositado en el exchange).
+            _update_kelly_from_balance(clob_bal)
             log.info(
-                " Kelly reserve auto: MIN_WALLET_RESERVE=$%.2f"
+                " Kelly desde CLOB: MIN_WALLET_RESERVE=$%.2f"
                 " (%.0f%% de CLOB $%.2f ← 100%% − %.0f%% Kelly × %d mercados)",
-                MIN_WALLET_RESERVE, kelly_reserve_pct * 100, clob_bal,
-                KELLY_FRACTION * 100, MAX_MARKETS_EXPOSURE,
+                MIN_WALLET_RESERVE, (1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE) * 100,
+                clob_bal, KELLY_FRACTION * 100, MAX_MARKETS_EXPOSURE,
             )
         recommended = BUDGET_PER_MARKET
         _auto_approve_enabled = os.getenv("PLACE_45_5M_AUTO_APPROVE", "false").strip().lower() in ("true", "1", "yes")
@@ -1598,6 +1604,18 @@ async def run():
         past_markets = {ts: v for ts, v in past_markets.items() if ts > _cutoff_now}
         placed_markets = {ts for ts in placed_markets if ts > _cutoff_now}
         last_ws_prices = {ts: v for ts, v in last_ws_prices.items() if ts > _cutoff_now}
+
+        # Limpiar tokens obsoletos del WS para evitar memory leak progresivo.
+        # Sin cleanup, el feed acumula 60+ tokens/hora (2 por mercado × 5m windows).
+        # Se llama cada 80 ciclos (~20s) para no bloquear el ciclo en condiciones normales.
+        if loop_count % 80 == 0:
+            _active_tokens: list[str] = []
+            for _pm_info in past_markets.values():
+                if _pm_info.get("up_token"):
+                    _active_tokens.append(_pm_info["up_token"])
+                if _pm_info.get("dn_token"):
+                    _active_tokens.append(_pm_info["dn_token"])
+            ws_feed.cleanup_tokens(_active_tokens)
 
         timestamps = next_market_timestamps(now)
 
@@ -1763,6 +1781,7 @@ async def run():
             _stat_error({"type": "check_bail_out", "error": str(_bail_err)[:150]})
 
         now_f = time.time()
+        _redeems_before = SESSION_STATS.get("redemptions", 0)
         if redeem_r_requested:
             redeem_r_requested = False
             log.info(" %sRedeem all (tecla r)...%s", C.Y, C.X)
@@ -1776,6 +1795,12 @@ async def run():
         elif not REDEEM_INTERVAL or (now_f - last_redeem_ts) >= REDEEM_INTERVAL:
             await try_redeem_all(client, relayer, past_markets)
             last_redeem_ts = now_f
+        # Si hubo redeems exitosos, refrescar balance y recalcular Kelly inmediatamente
+        # para que el siguiente mercado use el presupuesto actualizado.
+        if SESSION_STATS.get("redemptions", 0) > _redeems_before:
+            clob_bal, _ = await get_collateral_balance_allowance(client, force=True)
+            if clob_bal >= 0:
+                _update_kelly_from_balance(clob_bal)
 
         for ts, info in past_markets.items():
             if info.get("bailed") or info.get("redeemed"):
