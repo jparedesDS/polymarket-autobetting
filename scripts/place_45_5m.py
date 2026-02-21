@@ -888,8 +888,10 @@ async def try_redeem_all(client, relayer, past_markets: dict):
                 info["closed"] = mkt["closed"]
                 if not mkt["closed"]:
                     continue
-            up_bal = await check_token_balance(client, mkt["up_token"])
-            dn_bal = await check_token_balance(client, mkt["dn_token"])
+            up_bal, dn_bal = await asyncio.gather(
+                check_token_balance(client, mkt["up_token"]),
+                check_token_balance(client, mkt["dn_token"]),
+            )
             if up_bal <= 0 and dn_bal <= 0:
                 info["redeemed"] = True
                 continue
@@ -961,8 +963,10 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if not mkt["closed"]:
                 continue
 
-        up_bal = await check_token_balance(client, mkt["up_token"])
-        dn_bal = await check_token_balance(client, mkt["dn_token"])
+        up_bal, dn_bal = await asyncio.gather(
+            check_token_balance(client, mkt["up_token"]),
+            check_token_balance(client, mkt["dn_token"]),
+        )
 
         if up_bal <= 0 and dn_bal <= 0:
             info["redeemed"] = True
@@ -1334,24 +1338,32 @@ async def run():
 
     now = int(time.time())
     log.info("%sScanning recent 5m markets for redemption...%s", C.B, C.X)
-    scan_ts = REF_EPOCH
-    while scan_ts < now - 7200:
-        scan_ts += MARKET_INTERVAL
-    while scan_ts < now:
-        slug = f"{SLUG_PREFIX}-{scan_ts}"
+    # Recopilar todos los timestamps a escanear
+    _scan_ts_list: list[int] = []
+    _s = REF_EPOCH
+    while _s < now - 7200:
+        _s += MARKET_INTERVAL
+    while _s < now:
+        _scan_ts_list.append(_s)
+        _s += MARKET_INTERVAL
+    # Lanzar todas las llamadas get_market_info EN PARALELO (antes: ~24×200ms = 4.8s secuencial)
+    async def _safe_mkt(slug: str) -> dict | None:
         try:
-            mkt = await get_market_info(slug)
-            past_markets[scan_ts] = {
-                "redeemed": False,
-                "up_token": mkt["up_token"],
-                "dn_token": mkt["dn_token"],
-                "title": mkt.get("title", ""),
-                "condition_id": mkt.get("conditionId", ""),
-            }
-            placed_markets.add(scan_ts)
+            return await get_market_info(slug)
         except Exception:
-            pass
-        scan_ts += MARKET_INTERVAL
+            return None
+    _scan_slugs   = [f"{SLUG_PREFIX}-{t}" for t in _scan_ts_list]
+    _scan_results = await asyncio.gather(*[_safe_mkt(s) for s in _scan_slugs])
+    for _scan_t, _scan_m in zip(_scan_ts_list, _scan_results):
+        if _scan_m is not None:
+            past_markets[_scan_t] = {
+                "redeemed":    False,
+                "up_token":    _scan_m["up_token"],
+                "dn_token":    _scan_m["dn_token"],
+                "title":       _scan_m.get("title", ""),
+                "condition_id": _scan_m.get("conditionId", ""),
+            }
+            placed_markets.add(_scan_t)
     log.info("%sFound %d 5m market(s) to track (redemption).%s\n", C.B, len(past_markets), C.X)
 
     last_ws_prices = {}
@@ -1555,9 +1567,12 @@ async def run():
                      C.B, loop_count, C.X, mkt_str, C.Y, _cb, C.X, _roi_str)
 
         if loop_count % 80 == 0 and loop_count > 0:
-            positions = await fetch_positions(wallet_address)
+            # fetch_positions y get_collateral en paralelo (ahorra ~300ms por summary)
+            positions, (clob_now, _) = await asyncio.gather(
+                fetch_positions(wallet_address),
+                get_collateral_balance_allowance(client, force=True),
+            )
             _log_session_summary(wallet_address, positions, loop_count, 0)
-            clob_now, _ = await get_collateral_balance_allowance(client)
             if clob_now >= 0:
                 clob_bal = clob_now  # type: ignore[assignment]
                 _update_kelly_from_balance(clob_bal)
