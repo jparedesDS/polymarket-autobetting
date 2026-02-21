@@ -709,6 +709,13 @@ async def check_bail_out(
         if not btc_bail_triggered and not clob_bail_needed:
             continue
 
+        # Par-completo: ambas legs en cartera → ningún bail CLOB aplica.
+        # Usar caché para evitar 2 API calls/ciclo durante resolución de pares.
+        _up_cached = info.get("up_bal", -1)
+        _dn_cached = info.get("dn_bal", -1)
+        if not btc_bail_triggered and _up_cached > 0.5 and _dn_cached > 0.5:
+            continue  # par completo conocido — no hay bail que ejecutar
+
         # Balances en paralelo (~200ms → 0ms extra)
         try:
             up_bal, dn_bal = await asyncio.gather(
@@ -716,6 +723,12 @@ async def check_bail_out(
                 check_token_balance(client, dn_token),
             )
         except Exception:
+            continue
+
+        # Si ambas legs tienen saldo: par completo — no bail, actualizar caché
+        if not btc_bail_triggered and up_bal > 0.5 and dn_bal > 0.5:
+            info["up_bal"] = up_bal
+            info["dn_bal"] = dn_bal
             continue
 
         info["up_bal"] = up_bal
@@ -921,6 +934,16 @@ async def try_redeem_all(client, relayer, past_markets: dict):
             if up_bal <= 0 and dn_bal <= 0:
                 info["redeemed"] = True
                 continue
+            if not info.get("bailed") and not info.get("fill_classified"):
+                info["fill_classified"] = True
+                if up_bal > 0 and dn_bal > 0:
+                    SESSION_STATS["pairs_both_filled"] += 1
+                    log.info(" [FILL] PAR COMPLETO — UP=%.1f DN=%.1f (%s)", up_bal, dn_bal,
+                             mkt.get("title", slug)[:40])
+                else:
+                    SESSION_STATS["pairs_one_filled"] += 1
+                    filled_side = "UP" if up_bal > 0 else "DN"
+                    log.info(" [FILL] SINGLE LEG — solo %s llenó (%.1f shares)", filled_side, max(up_bal, dn_bal))
             cost_est = (up_bal + dn_bal) * PRICE
             gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
             log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f → on-chain",

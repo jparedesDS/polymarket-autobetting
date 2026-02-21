@@ -773,6 +773,14 @@ async def check_bail_out(
         if not btc_bail_triggered and not clob_bail_needed:
             continue  # ninguna señal activa
 
+        # Par-completo: ambas legs en cartera → ningún bail CLOB aplica (ambas condiciones
+        # requieren un lado vacío). Usar caché para evitar 2 API calls/ciclo innecesarios
+        # durante la resolución de un par (cuando el precio ganador sube hacia 1.0).
+        _up_cached = info.get("up_bal", -1)
+        _dn_cached = info.get("dn_bal", -1)
+        if not btc_bail_triggered and _up_cached > 0.5 and _dn_cached > 0.5:
+            continue  # par completo conocido — no hay bail que ejecutar
+
         # ----------------------------------------------------------------
         # Obtener balances en paralelo (ambas llamadas simultáneas, ~200ms → 0ms extra)
         # ----------------------------------------------------------------
@@ -782,6 +790,12 @@ async def check_bail_out(
                 check_token_balance(client, dn_token),
             )
         except Exception:
+            continue
+
+        # Si ambas legs tienen saldo: es un par completo — no bail, sólo actualizar caché
+        if not btc_bail_triggered and up_bal > 0.5 and dn_bal > 0.5:
+            info["up_bal"] = up_bal
+            info["dn_bal"] = dn_bal
             continue
 
         # Guardar en caché para la señal BTC del próximo ciclo
@@ -1556,8 +1570,7 @@ async def run():
             up_ask = ws_feed.get_best_ask(mkt["up_token"])
             dn_ask = ws_feed.get_best_ask(mkt["dn_token"])
             # Extraer hora del título (ej. "1:45PM-2:00PM ET")
-            import re as _re
-            _time_match = _re.search(r"\d{1,2}:\d{2}[AP]M[-–]\d{1,2}:\d{2}[AP]M", mkt.get("title", ""))
+            _time_match = _re_mod.search(r"\d{1,2}:\d{2}[AP]M[-–]\d{1,2}:\d{2}[AP]M", mkt.get("title", ""))
             _market_label = _time_match.group(0) if _time_match else mkt.get("title", slug)[:25]
             _dashboard.update_market(ts, up_ask=up_ask, dn_ask=dn_ask,
                                      label=_market_label, starts_in=max(0, secs_until))
@@ -1572,7 +1585,13 @@ async def run():
             if up_bal > 0 or dn_bal > 0:
                 log.info(" Already have position (UP=%.1f, DN=%.1f) — skipping", up_bal, dn_bal)
                 placed_markets.add(ts)
-                past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
+                past_markets[ts] = {
+                    "redeemed": False,
+                    "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
+                    "title": mkt.get("title", ""),
+                    "condition_id": mkt.get("conditionId", ""),
+                    "up_bal": up_bal, "dn_bal": dn_bal,
+                }
                 log.info("=" * 55)
                 continue
 
@@ -1590,7 +1609,13 @@ async def run():
                 if existing:
                     log.debug(" This market already has %d order(s) on book — skipping", len(existing))
                     placed_markets.add(ts)
-                    past_markets[ts] = {"redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"], "title": mkt.get("title", "")}
+                    past_markets[ts] = {
+                        "redeemed": False,
+                        "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
+                        "title": mkt.get("title", ""),
+                        "condition_id": mkt.get("conditionId", ""),
+                        "up_bal": -1, "dn_bal": -1,
+                    }
                     continue
                 # Límite exposición: no abrir más mercados si ya hay MAX con órdenes vivas
                 live_asset_ids = {o["asset_id"] for o in live_orders
@@ -1634,7 +1659,7 @@ async def run():
             )
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
-            log.info(" Done: %d order(s) placed. Cost: $%.2f", placed, BUDGET_PER_MARKET)
+            log.info(" Done: %d order(s) placed (paralelo). Max cost this market: $%.2f", placed, BUDGET_PER_MARKET)
 
             if placed > 0:
                 SESSION_STATS["markets_entered"] += 1
