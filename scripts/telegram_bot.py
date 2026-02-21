@@ -1029,6 +1029,13 @@ async def start(update, context):
         log.exception("dashboard on start")
         text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
     await update.message.reply_text(_tg_safe(text), reply_markup=main_keyboard(), parse_mode="Markdown")
+    # Mostrar chat_id para configurar alertas (evita getUpdates y conflicto 409)
+    cid = update.effective_chat.id if update.effective_chat else None
+    if cid is not None:
+        await update.message.reply_text(
+            f"📌 Tu chat_id (para alertas en .env):\nTELEGRAM_ALLOWED_CHAT_IDS={cid}",
+            parse_mode=None,
+        )
 
 
 async def cmd_summary(update, context):
@@ -1699,9 +1706,14 @@ def main():
                     # delay entre mensajes para no saturar rate-limit de Telegram
                     await asyncio.sleep(0.35)
 
-            app.job_queue.run_repeating(_send_pending_alerts, interval=15, first=10,
-                                        name="alert_poller")
-            log.info("Alert poller activo — revisando alertas cada 15s para %d chat(s)", len(_alert_chat_ids))
+            if getattr(app, "job_queue", None) is not None:
+                app.job_queue.run_repeating(_send_pending_alerts, interval=15, first=10,
+                                            name="alert_poller")
+                log.info("Alert poller activo — revisando alertas cada 15s para %d chat(s)", len(_alert_chat_ids))
+            else:
+                log.warning(
+                    "Alertas push no disponibles: instala el extra job-queue: pip install \"python-telegram-bot[job-queue]\""
+                )
         else:
             log.info("TELEGRAM_ALLOWED_CHAT_IDS no configurado — alertas push desactivadas")
 

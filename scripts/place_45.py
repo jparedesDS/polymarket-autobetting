@@ -1518,6 +1518,8 @@ async def run():
     _start_redeem_r_listener()
     if sys.stdin.isatty():
         log.info("Consola: pulsa **r** para Redeem all.")
+    if not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip():
+        log.info("Alertas Telegram: no se enviarán (configura TELEGRAM_ALLOWED_CHAT_IDS y ejecuta telegram_bot.py).")
     global _session_start_bal
     clob_bal: float = 0.0
     clob_bal, clob_allow = await get_collateral_balance_allowance(client)

@@ -16,11 +16,33 @@ Bot de control y dashboard para poly-autobetting: resumen de wallet, posiciones,
    ```
 6. (Opcional) Para restringir quién puede usar el bot: `TELEGRAM_ALLOWED_CHAT_IDS=tu_chat_id` (varios separados por coma). Si está vacío, cualquiera puede usar el bot.
 
-Para obtener tu `chat_id`: envía un mensaje al bot y revisa la URL al abrirlo en web, o usa @userinfobot.
+**Para recibir alertas push (ganancias y errores)** necesitas sí o sí:
+- `TELEGRAM_ALLOWED_CHAT_IDS=tu_chat_id` en `.env` (uno o más IDs separados por coma).
+- **Tener `telegram_bot.py` en ejecución** (o `run_all.py`). El bot lee `data/bot_alerts.jsonl` cada 15 s y envía los mensajes pendientes a esos chats.
+
+**Cómo obtener tu `chat_id`:**
+1. Envía `/start` a tu bot en Telegram.
+2. Abre en el navegador: `https://api.telegram.org/bot<TU_TOKEN>/getUpdates`.
+3. Busca `"chat":{"id": 123456789}` — ese número es tu chat_id. Ponlo en `.env`: `TELEGRAM_ALLOWED_CHAT_IDS=123456789`.
+
+Si no configuras `TELEGRAM_ALLOWED_CHAT_IDS` o no tienes el bot Telegram corriendo, **no recibirás ninguna alerta** (ni redeems ni errores); el bot 5m/15m sigue escribiendo en el fichero pero nadie las reenvía.
 
 ---
 
-## 2. Scripts relacionados
+## 2. Alertas push (ganancias, errores, bails)
+
+| Tipo      | Cuándo se envía | Ejemplo |
+|-----------|------------------|---------|
+| **Ganancia** | Cada redeem exitoso (relayer u on-chain) | 💰 ✅ Redeem +$1.20 \| Sesión: +$5.00 (ROI +3.9%) |
+| **Error** | Bail-out fallido, redeem on-chain fallido, errores graves | 🚨 ERROR [5m] … |
+| **Crítico** | Stop-loss de sesión, etc. | 🚨🚨 CRÍTICO [5m] … |
+| **Aviso** | Bail-out ejecutado, relayer → on-chain | ⚠️ [5m] BAIL-OUT UP 14sh … |
+
+Requisitos: ver punto 1 (TELEGRAM_ALLOWED_CHAT_IDS + telegram_bot.py en ejecución).
+
+---
+
+## 3. Scripts relacionados
 
 | Script | Descripción |
 |--------|-------------|
@@ -44,7 +66,7 @@ python scripts/run_all.py
 
 ---
 
-## 3. Botones y comportamiento
+## 4. Botones y comportamiento
 
 Tras enviar **/start** aparecen cuatro botones:
 
@@ -65,7 +87,7 @@ Tras enviar **/start** aparecen cuatro botones:
 
 ---
 
-## 4. Lógica de alertas (Redeem all y acciones)
+## 5. Lógica de alertas (Redeem all y acciones)
 
 - **Redeem all**
   1. Al pulsar: el mensaje pasa a "**Redeem all** — In progress… This may take up to 2 minutes."
@@ -85,7 +107,7 @@ Así todas las acciones que cambian estado te devuelven al Summary con un mensaj
 
 ---
 
-## 5. Leyenda de emojis en mensajes
+## 6. Leyenda de emojis en mensajes
 
 | Emoji | Uso |
 |-------|-----|
@@ -99,7 +121,7 @@ Así todas las acciones que cambian estado te devuelven al Summary con un mensaj
 
 ---
 
-## 6. Requisitos y fallos frecuentes
+## 7. Requisitos y fallos frecuentes
 
 - **`.env`**: `TELEGRAM_BOT_TOKEN` obligatorio. Opcional: `TELEGRAM_ALLOWED_CHAT_IDS`, `POLYMARKET_PRIVATE_KEY` (y Builder si usas Redeem) para que el dashboard y el redeem funcionen.
 - **Reinicio desde Telegram**: Para que "Restart" reinicie place_45 o copy_trader, hay que arrancar con **`run_all.py`** (o que los bots estén gestionados por los launchers con PID; ver README).

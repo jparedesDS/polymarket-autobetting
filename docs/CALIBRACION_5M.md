@@ -71,9 +71,30 @@ Si Polymarket “refresca más rápido” en la UI o en datos, en nuestro lado l
 
 ---
 
+## ¿Por qué hubo X bails? ¿Estamos preparados?
+
+**Los bails no se deben a ningún cambio de código reciente.** Son el mecanismo de stop-loss cuando solo una pata (UP o DN) se llenó y el mercado se va en contra:
+
+| Señal | Condición | Qué hace |
+|-------|-----------|----------|
+| **BAIL-BTC** | BTC se movió ≥ `BAIL_BTC_PCT` (0.35%) en contra de la pata que tienes | Vende antes de que el libro CLOB reprecie (RTDS va más rápido) |
+| **BAIL-OUT** | El ask del lado ganador ≥ `BAIL_PRICE` (0.68) y la otra pata = 0 | Vende al mejor bid (~0.30 neto con taker fee) |
+
+Si ves "3 bails" en una sesión: en 3 mercados solo se llenó una leg y se disparó una de las dos señales. Es **esperado**; el modelo asume ~20–26% de trades en bail con pérdida ~-33%. La ganancia viene de los pares completos (~+11%).
+
+**¿Estamos preparados?** Sí:
+- **Umbrales calibrados:** 0.68 (Monte Carlo + dataset 5m), 0.35% BTC.
+- **Doble capa:** RTDS (adelantado) + CLOB (confirmación).
+- **Ejecución:** cancel + sell en paralelo; alertas Telegram si falla la venta.
+- **Doc:** este archivo y [REDEEM_RELAYER](REDEEM_RELAYER.md), [EVITAR_429_RELAYER](EVITAR_429_RELAYER.md).
+
+Para ver en el log si cada bail fue por BTC o por libro: busca `[BAIL-BTC]` vs `[BAIL-OUT]` en `logs/bot_5m_YYYYMMDD.log`.
+
+---
+
 ## Análisis de logs en vivo
 
-Tras revisar los logs de la noche 20→21 feb: fill real **100%** par completo en las ventanas vistas, redeems OK, 2 bails con bail 0.72 (ahora usamos 0.68). La config **Kelly 10%, 4 mercados, fill 74%, bail 0.68** está alineada y es sostenible. Detalle: [LOGS_ANALISIS_KELLY_5M.md](LOGS_ANALISIS_KELLY_5M.md).
+Tras revisar los logs de la noche 20→21 feb: fill real **100%** par completo en las ventanas vistas, redeems OK, 2 bails con bail 0.72 (ahora usamos 0.68). La config **Kelly 10%, 4 mercados, fill 78%, bail 0.68** está alineada y es sostenible. Detalle: [LOGS_ANALISIS_KELLY_5M.md](LOGS_ANALISIS_KELLY_5M.md).
 
 ---
 

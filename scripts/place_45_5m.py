@@ -180,7 +180,7 @@ TAKER_FEE_AT_BAIL = max(0.0, min(0.05, float(os.getenv("PLACE_45_5M_TAKER_FEE_AT
 # (.env: PLACE_45_5M_BAIL_BTC_PCT)
 BAIL_BTC_PCT = float(os.getenv("PLACE_45_5M_BAIL_BTC_PCT", os.getenv("PLACE_45_BAIL_BTC_PCT", "0.35")) or 0.35)
 # Fill rate para E[ROI] en log. Default 74% = proxy dataset 5m (ambos ask>=0.45); backtest E[ROI] +16.6% con esto.
-P_BOTH_FILL_MODEL = max(0.01, min(0.99, float(os.getenv("PLACE_45_5M_P_BOTH_FILL_MODEL", "0.74") or 0.74)))
+P_BOTH_FILL_MODEL = max(0.01, min(0.99, float(os.getenv("PLACE_45_5M_P_BOTH_FILL_MODEL", "0.78") or 0.78)))
 # Stop-loss sesión: si balance cae este % desde arranque, deja de abrir nuevas posiciones (solo redeems/bails). 0 = desactivado (no bloquea).
 SESSION_STOP_LOSS_PCT = float(os.getenv("PLACE_45_5M_SESSION_STOP_LOSS_PCT", "0") or 0)
 _session_start_bal: float = 0.0
@@ -1308,7 +1308,7 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
 SUMMARY_SEP = "======================================================="
 
 _ANSI_RE = _re_mod.compile(r'\x1b\[[0-9;]*m')
-_BOX_W   = 55   # visible chars between │ and │
+_BOX_W   = 72   # visible chars between │ and │ (encuadra Órdenes + One-side retry)
 _last_summary_error_count = 0
 
 
@@ -1396,7 +1396,8 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
 
     now_dt  = datetime.now(timezone(timedelta(hours=1)))
     ts_str  = now_dt.strftime("%d %b %Y · %H:%M")
-    top_fill = f"─── SESSION SUMMARY [5m] · {ts_str} " + "─" * max(0, _BOX_W - 27 - len(ts_str))
+    # Prefijo "─── SESSION SUMMARY [5m] · " + ts_str + " " = 30 + len(ts_str); dashes hasta _BOX_W
+    top_fill = f"─── SESSION SUMMARY [5m] · {ts_str} " + "─" * max(0, _BOX_W - 30 - len(ts_str))
 
     log.info("")
     log.info("%s┌%s┐%s", C.B, top_fill, C.X)
@@ -1538,6 +1539,8 @@ async def run():
     _start_redeem_r_listener()
     if sys.stdin.isatty():
         log.info(" %sConsola: pulsa **r** para Redeem all.%s\n", C.Y, C.X)
+    if not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip():
+        log.info(" %sAlertas Telegram: no se enviarán (configura TELEGRAM_ALLOWED_CHAT_IDS y ejecuta telegram_bot.py).%s", C.Y, C.X)
     # Balance CLOB + AUTO MIN_WALLET_RESERVE basado en Kelly
     global _session_start_bal
     clob_bal: float = 0.0
@@ -1683,7 +1686,13 @@ async def run():
 
     last_ws_prices = {}
     last_redeem_ts = 0.0
-    clob_bal = -1.0  # balance CLOB; se actualiza al revisar órdenes o cada 80 ciclos (evita NameError en summary)
+    clob_bal = -1.0  # balance CLOB; se actualiza cada 80 ciclos o al revisar órdenes
+    try:
+        _bal, _ = await get_collateral_balance_allowance(client, force=True)
+        if _bal >= 0:
+            clob_bal = _bal
+    except Exception as _e:
+        log.debug(" Balance CLOB inicial no disponible: %s", _e)
 
     while True:
         if os.path.exists(PAUSE_FILE):
@@ -2022,7 +2031,7 @@ async def run():
             mkt_str = (
                 f"  {C.B}|{C.X}  ".join(parts)
                 if parts
-                else (f"{C.B}(sin posiciones aún){C.X}" if not past_markets else f"{C.B}(sin datos WS){C.X}")
+                else (f"{C.B}(sin posiciones aún){C.X}" if not past_markets else f"{C.B}(mercados redeem sin precios WS){C.X}")
             )
             # ROI de sesión: comparado con el balance al arrancar (no baseline histórico)
             if _session_start_bal > 0:
