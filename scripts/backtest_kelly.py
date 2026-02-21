@@ -129,16 +129,16 @@ def print_histogram(data: list, buckets: int = 8, label: str = "") -> None:
 
 # ── Gamma API ─────────────────────────────────────────────────────────────────
 
-def _slug_timestamps_past(days: int) -> list:
+def _slug_timestamps_past(days: int, interval_s: int = 900) -> list:
     now    = int(time.time())
     cutoff = now - days * 86400
     ts     = REF_15M
     while ts < cutoff:
-        ts += 900
+        ts += interval_s
     result = []
-    while ts <= now - 900:
+    while ts <= now - interval_s:
         result.append(ts)
-        ts += 900
+        ts += interval_s
     return result
 
 
@@ -182,17 +182,19 @@ def _estimate_p_both_fill(volume_usd: float, base_fill: float | None = None) -> 
         return 0.55
 
 
-def fetch_resolved_markets(days: int, quiet: bool = False) -> list:
+def fetch_resolved_markets(days: int, quiet: bool = False, interval: str = "15m") -> list:
     """
-    Descarga todos los mercados BTC 15m resueltos de los ultimos N dias.
+    Descarga todos los mercados BTC resueltos de los ultimos N dias.
     Devuelve lista de dicts con: slug, ts, up_won, outcome_prices, volume_usd.
     """
-    slugs = _slug_timestamps_past(days)
+    interval_s = 300 if interval == "5m" else 900
+    slugs = _slug_timestamps_past(days, interval_s)
     total = len(slugs)
+    slug_prefix = f"btc-updown-{interval}"
     if not quiet:
-        print(f"\n{B}Descargando mercados BTC 15m resueltos (ultimos {days} dias)...{X}")
-        print(f"Slugs a consultar: {total}  ({total * 900 // 3600:.0f}h de historia)")
-        print(DIM + "(puede tardar 30-60 s)" + X)
+        print(f"\n{B}Descargando mercados BTC {interval} resueltos (ultimos {days} dias)...{X}")
+        print(f"Slugs a consultar: {total}  ({total * interval_s // 3600:.0f}h de historia)")
+        print(DIM + "(puede tardar 30-120 s)" + X)
 
     results   = []
     not_found = 0
@@ -207,7 +209,7 @@ def fetch_resolved_markets(days: int, quiet: bool = False) -> list:
                 print(f"\r  [{bar}] {pct:4.0f}%  found={len(results)}  nf={not_found}",
                       end="", flush=True)
 
-            slug = f"btc-updown-15m-{ts}"
+            slug = f"{slug_prefix}-{ts}"
             mkt  = _fetch_event(slug, client)
 
             if mkt is None:
@@ -432,6 +434,9 @@ def parse_args():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--days",       type=int,   default=30,    help="Dias de historia")
+    p.add_argument("--interval",   type=str,   default="15m",
+                   choices=["5m", "15m"],
+                   help="Intervalo de mercado: 15m (place_45) o 5m (place_45_5m)")
     p.add_argument("--price",      type=float, default=0.45,  help="Precio de entrada")
     p.add_argument("--mode",       type=str,   default="maker",
                    choices=["maker", "taker"],                 help="maker=place_45, taker=copy_trader")
@@ -439,11 +444,11 @@ def parse_args():
     p.add_argument("--sims",       type=int,   default=10000, help="Simulaciones Monte Carlo")
     p.add_argument("--kelly",      type=float, default=None,  help="Kelly actual en .env para comparar (e.g. 0.11)")
     p.add_argument("--dd-limit",   type=float, default=20.0,  help="Limite P95 drawdown para Kelly seguro (%%)")
-    p.add_argument("--bail-price", type=float, default=0.72,
+    p.add_argument("--bail-price", type=float, default=0.68,
                    help="BAIL_PRICE del bot: cuando el lado ganador toca este precio, "
                         "el bot vende el lado perdedor al precio opuesto. "
                         "0 = desactivado (modelo usa -100%% en single-leg lose). "
-                        "Default: 0.72 (igual que place_45.py)")
+                        "Default: 0.68 (igual que place_45.py)")
     p.add_argument("--seed",       type=int,   default=42,    help="Semilla RNG")
     p.add_argument("--quiet",      action="store_true",        help="Sin barra de progreso")
     return p.parse_args()
@@ -458,7 +463,7 @@ def main():
     print_header(args.mode)
 
     # ── 1. Descargar datos ────────────────────────────────────────────────────
-    markets = fetch_resolved_markets(args.days, quiet=args.quiet)
+    markets = fetch_resolved_markets(args.days, quiet=args.quiet, interval=args.interval)
 
     if len(markets) < 10:
         print(f"{R}Pocos mercados ({len(markets)}). Aumenta --days o revisa conexion.{X}")
@@ -700,7 +705,7 @@ def main():
     # ── 9. Recomendacion final ────────────────────────────────────────────────
     print_section("8. RECOMENDACION FINAL")
 
-    env_key = "PLACE_45_KELLY_FRACTION" if args.mode == "maker" else "COPY_TRADER_COPY_SIZE"
+    env_key = ("PLACE_45_5M_KELLY_FRACTION" if args.interval == "5m" else "PLACE_45_KELLY_FRACTION") if args.mode == "maker" else "COPY_TRADER_COPY_SIZE"
     env_current = float(os.getenv(env_key, "0.11" if args.mode == "maker" else "5"))
 
     print_kv("Modo analizado",              f"{B}{args.mode.upper()}{X}  ({'place_45' if args.mode == 'maker' else 'copy_trader'})")
@@ -759,8 +764,12 @@ def main():
 
     if args.mode == "maker" and f_safe:
         print(f"  {B}Linea sugerida para .env:{X}")
-        print(f"  {C}PLACE_45_KELLY_FRACTION={f_safe}{X}")
-        print(f"  {C}PLACE_45_5M_KELLY_FRACTION={max(0.04, round(f_safe * 0.55, 3))}{X}")
+        if args.interval == "15m":
+            print(f"  {C}PLACE_45_KELLY_FRACTION={f_safe}{X}")
+            print(f"  {C}PLACE_45_BAIL_PRICE={args.bail_price}{X}")
+        else:
+            print(f"  {C}PLACE_45_5M_KELLY_FRACTION={f_safe}{X}")
+            print(f"  {C}PLACE_45_5M_BAIL_PRICE={args.bail_price}{X}")
     print()
 
 
