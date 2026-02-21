@@ -1257,25 +1257,27 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     # ── RENDIMIENTO / ROI ───────────────────────────────────────────────────
     gain_est  = SESSION_STATS.get("total_gain_estimate", 0.0)
     cost_est  = SESSION_STATS.get("total_cost_estimate", 0.0)
-    has_perf  = _roi or (_baseline_total is not None) or gain_est > 0
-    if has_perf:
-        _sect("Rendimiento")
-        if gain_est > 0 or cost_est > 0:
-            ses_col  = C.G if gain_est >= 0 else C.R
-            ses_sign = "+" if gain_est >= 0 else ""
-            _bl(f"   {'Est. sesión':<16} {ses_col}{ses_sign}${gain_est:.2f}{C.X}")
-        if _baseline_total is not None and _baseline_total > 0 and total > 0:
-            ses_pnl = total - _baseline_total
-            ses_pct = 100.0 * ses_pnl / _baseline_total
-            col  = C.G if ses_pnl >= 0 else C.R
-            sign = "+" if ses_pnl >= 0 else ""
-            arr  = "▲" if ses_pnl >= 0 else "▼"
-            _bl(f"   {arr} {'Desde inicio':<14} {col}{sign}${ses_pnl:.2f}  ({sign}{ses_pct:.1f}%){C.X}")
-        if _roi:
-            pnl_col = C.G if _roi["pnl"] >= 0 else C.R
-            sign    = "+" if _roi["pnl"] >= 0 else ""
-            arr     = "▲" if _roi["pnl"] >= 0 else "▼"
-            _bl(f"   {arr} {'Desde ' + _roi['start_date']:<14} {pnl_col}{sign}${_roi['pnl']:.2f}  ({sign}{_roi['roi_pct']:.1f}%){C.X}")
+    _sect("Rendimiento")
+    # ROI de sesión actual (desde arranque del bot, usando CLOB)
+    _cb_now = None
+    try:
+        from src.bot.balance_log import get_bot_balance as _gbb2
+        _cb_now = float((_gbb2("place_45_5m") or {}).get("clob_balance") or 0) or None
+    except Exception:
+        pass
+    if _session_start_bal > 0:
+        _cur = _cb_now if (_cb_now and _cb_now > 0) else (_session_start_bal + gain_est)
+        _ses_pnl = _cur - _session_start_bal
+        _ses_pct = 100.0 * _ses_pnl / _session_start_bal
+        _sc  = C.G if _ses_pnl >= 0 else C.R
+        _ss  = "+" if _ses_pnl >= 0 else ""
+        _arr = "▲" if _ses_pnl >= 0 else "▼"
+        _bl(f"   {_arr} {'Esta sesión':<14} {_sc}{_ss}${_ses_pnl:.2f}  ({_ss}{_ses_pct:.1f}%){C.X}"
+            f"  inicio: ${_session_start_bal:.2f}")
+    if gain_est > 0 or cost_est > 0:
+        gc   = C.G if gain_est >= 0 else C.R
+        gs   = "+" if gain_est >= 0 else ""
+        _bl(f"   {'Est. redeems':<16} {gc}{gs}${gain_est:.2f}{C.X}")
 
     # ── ACTIVIDAD ───────────────────────────────────────────────────────────
     _sect("Actividad")
@@ -1734,14 +1736,18 @@ async def run():
                     f"  S={_sum:.3f}{_sig}"
                 )
             mkt_str = f"  {C.B}|{C.X}  ".join(parts) if parts else f"{C.B}(sin datos WS){C.X}"
-            try:
-                from src.bot.balance_log import get_roi as _get_roi
-                _roi_c = _get_roi(_cb)
-                _roi_str = (
-                    f"  {C.G if _roi_c['pnl'] >= 0 else C.R}"
-                    f"ROI {'+' if _roi_c['pnl'] >= 0 else ''}{_roi_c['roi_pct']:.2f}%{C.X}"
-                ) if _roi_c else ""
-            except Exception:
+            # ROI de sesión: comparado con el balance al arrancar (no baseline histórico)
+            if _session_start_bal > 0:
+                _gain_est = SESSION_STATS.get("total_gain_estimate", 0.0)
+                _ses_pct  = (_cb - _session_start_bal) / _session_start_bal * 100
+                _ses_col  = C.G if _ses_pct >= 0 else C.R
+                _gain_col = C.G if _gain_est > 0 else (C.X if _gain_est == 0 else C.R)
+                _roi_str  = (
+                    f"  {_ses_col}{'▲' if _ses_pct >= 0 else '▼'}"
+                    f"{'+' if _ses_pct >= 0 else ''}{_ses_pct:.1f}%{C.X}"
+                    f"  {_gain_col}(+${_gain_est:.2f}){C.X}"
+                )
+            else:
                 _roi_str = ""
             log.info("%s#%d [5m]%s  %s  %sCLOB $%.2f%s%s",
                      C.B, loop_count, C.X, mkt_str, C.Y, _cb, C.X, _roi_str)
