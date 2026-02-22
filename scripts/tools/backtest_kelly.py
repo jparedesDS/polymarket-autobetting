@@ -170,7 +170,7 @@ def _estimate_p_both_fill(volume_usd: float, base_fill: float | None = None) -> 
     Valores calibrados empiricamente para mercados BTC 15m en Polymarket:
       - volume > $100K: mercados muy activos -> fill rate ~90%
       - volume $20K-100K: mercados activos  -> fill rate ~82%
-      - volume $5K-20K:  mercados medios    -> fill rate ~72%
+      - volume $5K-20K:  mercados medios   -> fill rate ~72%
       - volume < $5K:    mercados poco liq. -> fill rate ~55%
     """
     if base_fill is not None:
@@ -183,6 +183,24 @@ def _estimate_p_both_fill(volume_usd: float, base_fill: float | None = None) -> 
         return 0.72
     else:
         return 0.55
+
+
+def _estimate_p_both_fill_5m(volume_usd: float, base_fill: float | None = None) -> float:
+    """
+    Misma logica que _estimate_p_both_fill pero para ventana 5m: menos tiempo
+    para que ambos lados toquen 0.45 -> fill rate empiricamente mas bajo.
+    Recalibrar con analyse_dataset sobre CSV 5m (14+ dias) y --fill-both si hace falta.
+    """
+    if base_fill is not None:
+        return base_fill
+    if volume_usd >= 100_000:
+        return 0.70
+    elif volume_usd >= 20_000:
+        return 0.58
+    elif volume_usd >= 5_000:
+        return 0.48
+    else:
+        return 0.38
 
 
 def load_markets_from_csv(csv_path: str) -> list:
@@ -334,24 +352,27 @@ def roi_for_trade(
 
 
 def build_return_series(
-    markets     : list,
-    entry_price : float,
-    mode        : str,
-    rng         : random.Random,
-    forced_fill : float | None = None,
-    bail_price  : float = 0.0,
+    markets      : list,
+    entry_price  : float,
+    mode         : str,
+    rng          : random.Random,
+    forced_fill  : float | None = None,
+    bail_price   : float = 0.0,
+    use_5m_fill  : bool = False,
 ) -> list:
     """
     Por cada mercado resuelto, simula el retorno de la estrategia.
     Usa el volumen del mercado para estimar p_both_fill si forced_fill=None.
+    use_5m_fill: usar curva 5m (mas baja) para ventanas de 5 min.
     """
     roi_both = roi_for_trade("both", entry_price, mode, bail_price)
     roi_win  = roi_for_trade("win",  entry_price, mode, bail_price)
     roi_lose = roi_for_trade("lose", entry_price, mode, bail_price)
 
+    est = _estimate_p_both_fill_5m if use_5m_fill else _estimate_p_both_fill
     returns = []
     for mkt in markets:
-        p_both = _estimate_p_both_fill(mkt["volume_usd"], forced_fill)
+        p_both = est(mkt["volume_usd"], forced_fill)
         p_one  = max(0.0, min(0.95 - p_both, (1.0 - p_both) * 0.70))
         # p_none = 1 - p_both - p_one
 
@@ -505,14 +526,22 @@ def main():
     print_header(args.mode)
 
     # ÔöÇÔöÇ 1. Descargar datos ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
-    markets = fetch_resolved_markets(args.days, quiet=args.quiet, interval=args.interval)
+    is_5m = args.interval == "5m"
+    if args.csv:
+        markets = load_markets_from_csv(args.csv)
+        if "5m" in args.csv:
+            is_5m = True
+        if not args.quiet:
+            print(f"\n{B}Cargado desde CSV: {args.csv}  ({len(markets)} mercados)  [curva fill 5m: {is_5m}]{X}\n")
+    else:
+        markets = fetch_resolved_markets(args.days, quiet=args.quiet, interval=args.interval)
 
     if len(markets) < 10:
-        print(f"{R}Pocos mercados ({len(markets)}). Aumenta --days o revisa conexion.{X}")
+        print(f"{R}Pocos mercados ({len(markets)}). Aumenta --days o usa --csv con dataset 14+ dias.{X}")
         sys.exit(1)
 
     # ÔöÇÔöÇ 2. Datos historicos ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
-    print_section("1. DATOS HISTORICOS (Gamma API)")
+    print_section("1. DATOS HISTORICOS (" + ("CSV" if args.csv else "Gamma API") + ")")
 
     n_total  = len(markets)
     n_up_won = sum(1 for m in markets if m["up_won"])
@@ -537,14 +566,15 @@ def main():
     print_kv("Volumen mediano por mercado", f"${vol_med:,.0f}")
     print_kv("Volumen promedio",           f"${vol_avg:,.0f}  (min ${vol_min:,.0f}  max ${vol_max:,.0f})")
 
-    # p_both_fill promedio ponderado por volumen
+    # p_both_fill promedio: forzado, o estimado con curva 15m/5m segun intervalo
     if args.fill_both is not None:
         avg_fill = args.fill_both
         fill_src = f"forzado por --fill-both"
     else:
-        fills = [_estimate_p_both_fill(m["volume_usd"]) for m in markets]
+        est_fill = _estimate_p_both_fill_5m if is_5m else _estimate_p_both_fill
+        fills = [est_fill(m["volume_usd"]) for m in markets]
         avg_fill = statistics.mean(fills)
-        fill_src = "estimado desde volumen por mercado"
+        fill_src = "estimado desde volumen (curva 5m)" if is_5m else "estimado desde volumen por mercado"
     avg_one  = max(0.0, (1.0 - avg_fill) * 0.70)
     avg_none = max(0.0, 1.0 - avg_fill - avg_one)
     print_kv("P(ambas legs llenas) promedio", f"{avg_fill:.1%}  [{fill_src}]")
@@ -611,6 +641,7 @@ def main():
         rng         = rng,
         forced_fill = args.fill_both,
         bail_price  = args.bail_price,
+        use_5m_fill = is_5m,
     )
 
     mean_r = statistics.mean(ret_series)

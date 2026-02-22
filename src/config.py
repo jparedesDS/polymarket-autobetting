@@ -90,6 +90,38 @@ PLACE_45_5M_HOURLY_SWEEP_MINUTE = max(0, min(59, _env_int("PLACE_45_5M_HOURLY_SW
 # Reserva y auto-approve
 PLACE_45_5M_MIN_WALLET_RESERVE = max(1.0, min(1000.0, _env_float("PLACE_45_5M_MIN_WALLET_RESERVE", 50.0)))
 PLACE_45_5M_AUTO_APPROVE = _env_bool("PLACE_45_5M_AUTO_APPROVE", False)
+# Desviación por fee: reducir limit price en este % para que coste efectivo (post-fee) ≈ PRICE. 0 = desactivado. Ej: 0.015 = 1.5%.
+PLACE_45_5M_FEE_ADJUST_PCT = max(0.0, min(0.05, _env_float("PLACE_45_5M_FEE_ADJUST_PCT", 0.0)))
+
+# --- place_45 (15m): mismas claves que 5m, prefijo PLACE_45_ ---
+# Así place_45 y place_45_5m comparten lógica; backtest_kelly usa --interval 15m/5m.
+PLACE_45_MAX_BUDGET_PER_MARKET = _env_float("PLACE_45_MAX_BUDGET_PER_MARKET", 0.0)
+PLACE_45_MAX_MARKETS = max(1, _env_int("PLACE_45_MAX_MARKETS", 2))
+PLACE_45_KELLY_ENABLED = _env_bool("PLACE_45_KELLY_ENABLED", True)
+PLACE_45_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_KELLY_FRACTION", 0.15)))
+PLACE_45_BAIL_PRICE = max(0.51, min(0.95, _env_float("PLACE_45_BAIL_PRICE", 0.68)))
+PLACE_45_TAKER_FEE_AT_BAIL = max(0.0, min(0.05, _env_float("PLACE_45_TAKER_FEE_AT_BAIL", 0.011)))
+PLACE_45_BAIL_BTC_PCT = _env_float("PLACE_45_BAIL_BTC_PCT", 0.30)
+PLACE_45_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_P_BOTH_FILL_MODEL", 0.82)))
+PLACE_45_SESSION_STOP_LOSS_PCT = _env_float("PLACE_45_SESSION_STOP_LOSS_PCT", 0.0)
+PLACE_45_MIN_BAIL_BID = max(0.0, _env_float("PLACE_45_MIN_BAIL_BID", 0.04))
+
+PLACE_45_MAX_REDEEMS_PER_RUN = max(0, _env_int("PLACE_45_MAX_REDEEMS_PER_RUN", 0))
+_place45_relay = _env_float("PLACE_45_RELAYER_DELAY_BETWEEN_REDEEMS", -1.0)
+if _place45_relay < 0:
+    _place45_relay = _env_float("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", 3.0)
+PLACE_45_RELAYER_DELAY = max(0.0, _place45_relay)
+PLACE_45_REDEEM_INTERVAL_SECONDS = max(0, _env_int("PLACE_45_REDEEM_INTERVAL_SECONDS", 60))
+PLACE_45_LOOP_INTERVAL_SECONDS = max(0.25, _env_float("PLACE_45_LOOP_INTERVAL_SECONDS", 0.25))
+PLACE_45_REDEEM_STATUS_POLL_INTERVAL = max(1.0, min(10.0, _env_float("PLACE_45_REDEEM_STATUS_POLL_INTERVAL", 2.0)))
+PLACE_45_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("PLACE_45_GAMMA_HTTP_TIMEOUT", 10)))
+
+PLACE_45_AUTO_ONCHAIN_ON_429 = _env_bool("PLACE_45_AUTO_ONCHAIN_ON_429", True)
+PLACE_45_REDEEM_ONCHAIN_COOLDOWN_SECONDS = max(0, _env_int("PLACE_45_REDEEM_ONCHAIN_COOLDOWN_SECONDS", 3600))
+PLACE_45_REDEEM_FAILURES_BEFORE_ONCHAIN = max(0, _env_int("PLACE_45_REDEEM_FAILURES_BEFORE_ONCHAIN", 3))
+PLACE_45_MIN_WALLET_RESERVE = max(1.0, min(1000.0, _env_float("PLACE_45_MIN_WALLET_RESERVE", 50.0)))
+# Desviación por fee (igual que 5m): limit price = PRICE * (1 - FEE_ADJUST_PCT). 0 = desactivado.
+PLACE_45_FEE_ADJUST_PCT = max(0.0, min(0.05, _env_float("PLACE_45_FEE_ADJUST_PCT", 0.0)))
 
 # --- Telegram ---
 TELEGRAM_BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN")

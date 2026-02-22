@@ -129,6 +129,20 @@ Solo si usas copy_trader:
 
 ---
 
+## CTF y Fill real (place_45 / place_45_5m)
+
+**CTF (Conditional Token Framework)**  
+- Necesario **desde el principio** para que bail-out y SELL funcionen. Si no está aprobado, las ventas (bail) fallan con "sin allowance CTF".
+- El bot comprueba CTF al arrancar; si `PLACE_45_5M_AUTO_APPROVE=true` y falta CTF, intenta aprobar on-chain. Tras aprobar, conviene reiniciar para que verifique de nuevo.
+- Una vez: `python scripts/tools/approve_allowance.py` (o auto-approve al inicio).
+
+**Fill real bajo (25–40%) / muchas patas únicas**  
+- **Fill real** = de los mercados ya resueltos (par completo + single leg + bail), qué % tuvo **ambas patas** llenas.
+- Si sale bajo, suele ser por **muchos single leg**: solo llenó UP o solo DN (liquidez/timing). No es un bug del contador.
+- Puedes bajar `PLACE_45_5M_P_BOTH_FILL_MODEL` para que Kelly no asuma tanto fill, o revisar horario/liquidez.
+
+---
+
 ## Resumen rápido “mismo que oficial”
 
 Para que la configuración sea la misma que la del repo oficial (Kelly y demás):

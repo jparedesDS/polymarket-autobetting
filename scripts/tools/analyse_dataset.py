@@ -1,6 +1,6 @@
-﻿"""
+"""
 Analiza un CSV de dataset 5m/15m ya generado (sin volver a descargar).
-Muestra calibraci├│n BAIL_BTC_PCT, BAIL_PRICE y sugiere valores para .env.
+Muestra calibración BAIL_BTC_PCT, BAIL_PRICE y sugiere valores para .env.
 
 Uso:
     python scripts/analyse_dataset.py data/dataset_5m_60d.csv
@@ -10,8 +10,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import sys
 from pathlib import Path
+
+# Salida UTF-8 en Windows (evita AN??LISIS, ??? en consola)
+if hasattr(sys.stdout, "buffer"):
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 G = "\033[32m"
 R = "\033[31m"
@@ -50,6 +55,9 @@ def load_dataset(path: str) -> list[dict]:
             for k, v in r.items():
                 if k in ("up_won",):
                     row[k] = _bool(v)
+                elif k == "interval_m":
+                    vi = _float(v)
+                    row[k] = int(vi) if vi is not None and vi == int(vi) else vi
                 elif k in (
                     "btc_open", "btc_close", "btc_high", "btc_low", "btc_pct_move",
                     "btc_pct_high", "btc_pct_low", "volume_usd",
@@ -63,10 +71,22 @@ def load_dataset(path: str) -> list[dict]:
     return rows
 
 
+def filter_by_interval(dataset: list[dict], interval_tag: str) -> list[dict]:
+    """Filtra por interval_m si existe: 5m -> 5, 15m -> 15."""
+    want_m = 5 if interval_tag == "5m" else 15
+    if not dataset:
+        return dataset
+    if _float(dataset[0].get("interval_m")) is None and dataset[0].get("slug"):
+        # Inferir por slug
+        return [r for r in dataset if f"-{interval_tag}-" in str(r.get("slug", ""))]
+    return [r for r in dataset if _float(r.get("interval_m")) == want_m]
+
+
 def analyse(dataset: list[dict], interval_tag: str) -> None:
+    dataset = filter_by_interval(dataset, interval_tag)
     n = len(dataset)
     if n == 0:
-        print("  No hay filas v├ílidas en el dataset.")
+        print("  No hay filas validas en el dataset (o ninguna con este intervalo).")
         return
 
     print(f"\n{B}{'='*64}{X}")
@@ -111,6 +131,8 @@ def analyse(dataset: list[dict], interval_tag: str) -> None:
         col = G if precision >= 70 else (Y if precision >= 55 else R)
         print(f"  {thr:>7.2f}%  {len(triggered):>10}  {correct:>9}  {false_pos:>7}  {col}{precision:>9.1f}%{X}")
 
+    fill_proxy_pct = None
+    fill_proxy_dec = None
     clob_rows = [r for r in dataset if _float(r.get("clob_ask_max_up")) is not None or _float(r.get("clob_ask_max_dn")) is not None]
     clob_rows = [r for r in clob_rows if _float(r.get("clob_ask_max_up")) or _float(r.get("clob_ask_max_dn"))]
     if clob_rows:
@@ -120,9 +142,10 @@ def analyse(dataset: list[dict], interval_tag: str) -> None:
             return float(x) if x is not None and x != "" else 0.0
         both_touched_45 = sum(1 for r in clob_rows if _v(r, "clob_ask_max_up") >= 0.45 and _v(r, "clob_ask_max_dn") >= 0.45)
         fill_proxy_pct = both_touched_45 / len(clob_rows) * 100 if clob_rows else 0
+        fill_proxy_dec = fill_proxy_pct / 100.0
         print(f"\n  {B}Fill rate (proxy desde CLOB):{X}")
         print(f"    Mercados con CLOB: {len(clob_rows)}  |  Ambos ask>=0.45: {both_touched_45}  ->  {fill_proxy_pct:.1f}%")
-        print(f"    (Usar como referencia; fill real = session summary del bot o backtest_kelly.)")
+        print(f"    (Proxy = liquidez tocó 0.45 en ambos lados; fill real suele ser menor por latencia.)")
         print(f"\n  {B}Calibracion BAIL_PRICE (ask max del ganador):{X}")
 
         def _val(r: dict, key: str) -> float:
@@ -154,11 +177,21 @@ def analyse(dataset: list[dict], interval_tag: str) -> None:
         print(f"  {C}{env_key}={best_bail_btc}  # precision={best_prec:.1f}% en este dataset{X}")
     else:
         print(f"  {Y}No hay suficientes triggers para recomendar {env_key}{X}")
-    print(f"  BAIL_PRICE=0.68 (5m) / 0.72 (15m) - revisa tabla false+ arriba si quieres afinar.\n")
+    print(f"  BAIL_PRICE=0.68 (5m) / 0.72 (15m) - revisa tabla false+ arriba si quieres afinar.")
+    if clob_rows and fill_proxy_pct is not None:
+        suggest = round(fill_proxy_dec, 2)
+        conservative = round(min(0.99, fill_proxy_dec * 0.92), 2)
+        if interval_tag == "5m":
+            print(f"  {C}PLACE_45_5M_P_BOTH_FILL_MODEL={suggest}  # proxy dataset {fill_proxy_pct:.0f}%{X}")
+            print(f"  {Y}  (conservador: PLACE_45_5M_P_BOTH_FILL_MODEL={conservative} si el fill real del bot sigue por debajo){X}")
+        else:
+            print(f"  {C}PLACE_45_P_BOTH_FILL_MODEL={suggest}  # proxy dataset {fill_proxy_pct:.0f}%{X}")
+            print(f"  {Y}  (conservador: PLACE_45_P_BOTH_FILL_MODEL={conservative} si el fill real del bot sigue por debajo){X}")
+    print()
 
 
 def main():
-    p = argparse.ArgumentParser(description="Analiza CSV de dataset 5m/15m (calibraci├│n BAIL_BTC_PCT, BAIL_PRICE)")
+    p = argparse.ArgumentParser(description="Analiza CSV de dataset 5m/15m (calibración BAIL_BTC_PCT, BAIL_PRICE)")
     p.add_argument("csv_path", help="Ruta al CSV (ej. data/dataset_5m_60d.csv)")
     p.add_argument("--interval", default=None, choices=["5m", "15m"], help="Inferido del nombre del archivo si no se indica")
     args = p.parse_args()

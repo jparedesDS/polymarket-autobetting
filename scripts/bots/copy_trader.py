@@ -831,13 +831,16 @@ async def try_redeem_all(client, relayer, wallet: str):
             del _redeem_markets[cid]
 
 
-async def fetch_activity(user: str, limit=None) -> list:
-    """Poll activity?user=...&type=TRADE. limit por defecto ACTIVITY_LIMIT (mas trades por request)."""
+async def fetch_activity(user: str, limit=None, since_ts: int | None = None) -> list:
+    """Poll Data API /activity: user, type=TRADE. since_ts opcional → solo trades con timestamp > since_ts (menos payload)."""
     if limit is None:
         limit = ACTIVITY_LIMIT
+    params: dict = {"user": user, "type": "TRADE", "limit": limit}
+    if since_ts is not None and since_ts > 0:
+        params["start"] = since_ts + 1  # API lower bound inclusive → solo más recientes
     try:
         async with httpx.AsyncClient(timeout=DATA_API_HTTP_TIMEOUT) as c:
-            r = await c.get(ACTIVITY_URL, params={"user": user, "type": "TRADE", "limit": limit})
+            r = await c.get(ACTIVITY_URL, params=params)
             r.raise_for_status()
             data = r.json()
             return data if isinstance(data, list) else []
@@ -997,8 +1000,10 @@ async def run():
                 last_redeem_ts = now
                 await try_redeem_all(client, relayer, proxy)
 
-            # --- Poll activity en paralelo (misma lógica/velocidad que bot 5m) ---
-            trades_per_user = await asyncio.gather(*[fetch_activity(u) for u in user_addresses])
+            # --- Poll activity en paralelo; desde 2º poll pedimos solo trades nuevos (start=last_ts+1) ---
+            trades_per_user = await asyncio.gather(*[
+                fetch_activity(u, since_ts=last_ts_by_user.get(u, 0) or 0) for u in user_addresses
+            ])
             for user, trades in zip(user_addresses, trades_per_user):
                 if not trades:
                     continue

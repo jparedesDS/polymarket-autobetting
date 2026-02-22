@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -53,6 +53,7 @@ from src.config import (
     PLACE_45_5M_HOURLY_SWEEP_MINUTE as HOURLY_SWEEP_MINUTE,
     PLACE_45_5M_MIN_WALLET_RESERVE as MIN_WALLET_RESERVE,
     PLACE_45_5M_AUTO_APPROVE as _CONFIG_AUTO_APPROVE,
+    PLACE_45_5M_FEE_ADJUST_PCT as FEE_ADJUST_PCT,
     TELEGRAM_ALLOWED_CHAT_IDS,
 )
 from src.bot.colores import C
@@ -153,13 +154,15 @@ def _start_redeem_r_listener():
 MARKET_INTERVAL = 300  # 5 min
 SLUG_PREFIX = "btc-updown-5m"
 TOTAL_BUDGET = _MAX_BUDGET_ENV if _MAX_BUDGET_ENV > 0 else 10_000  # 10k = efectivamente sin cap
-RESERVE_PCT = 0.20
+RESERVE_PCT = 0.20  # Sobreescrito por Kelly: 1 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE
 PCT_UP = 0.50
 PCT_DOWN = 0.50
 PRICE = 0.45
+# Precio efectivo para órdenes: desviación por fee (coste post-fee ≈ PRICE). Ver docs/VELOCIDAD_APIS_Y_CONFIG.md.
+ORDER_PRICE = round(PRICE * (1.0 - FEE_ADJUST_PCT), 3) if FEE_ADJUST_PCT else PRICE
 
 USABLE_BUDGET = TOTAL_BUDGET * (1 - RESERVE_PCT)
-BUDGET_PER_MARKET = 10  # Sobreescrito por Kelly si KELLY_ENABLED=true
+BUDGET_PER_MARKET = 10  # Sobreescrito por Kelly si KELLY_ENABLED
 SHARES_UP = max(1, int((BUDGET_PER_MARKET * PCT_UP) / PRICE))
 SHARES_DOWN = max(1, int((BUDGET_PER_MARKET * PCT_DOWN) / PRICE))
 
@@ -180,9 +183,9 @@ _redeem_lock: "asyncio.Lock | None" = None
 
 
 def _update_kelly_from_balance(bal: float) -> None:
-    """Recalcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN y MIN_WALLET_RESERVE
-    con el balance actual. Llámalo cada vez que clob_bal se refresque."""
-    global BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, MIN_WALLET_RESERVE
+    """Recalcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, RESERVE_PCT y MIN_WALLET_RESERVE
+    con el balance actual (todas las variables adaptadas a Kelly)."""
+    global BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN, USABLE_BUDGET, RESERVE_PCT, MIN_WALLET_RESERVE
     if not KELLY_ENABLED or bal <= 0:
         return
     raw_budget = bal * KELLY_FRACTION
@@ -193,6 +196,7 @@ def _update_kelly_from_balance(bal: float) -> None:
     SHARES_DOWN = max(1, int((budget * PCT_DOWN) / PRICE))
     USABLE_BUDGET = budget * MAX_MARKETS_EXPOSURE
     kelly_reserve_pct = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
+    RESERVE_PCT = kelly_reserve_pct
     MIN_WALLET_RESERVE = max(5.0, round(bal * kelly_reserve_pct, 2))
 
 
@@ -210,6 +214,9 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     budget      = round(budget, 2)
     shares_up   = max(1, int((budget * PCT_UP)   / PRICE))
     shares_down = max(1, int((budget * PCT_DOWN) / PRICE))
+    # Variables adaptadas a Kelly: RESERVE_PCT = 1 - f* × N mercados
+    global RESERVE_PCT
+    RESERVE_PCT = max(0.0, 1.0 - KELLY_FRACTION * MAX_MARKETS_EXPOSURE)
 
     edge_pct    = ((1.0 - PRICE * 2) / (PRICE * 2)) * 100
     total_exp   = budget * MAX_MARKETS_EXPOSURE
@@ -815,8 +822,7 @@ async def cancel_market_orders(client, token_ids: set):
             _stat_error({"type": "cancel", "error": str(e)})
             log.error(" Error cancelling: %s", e)
             if attempt == 0 and ("timeout" in str(e).lower() or "connection" in str(e).lower() or "429" in str(e)):
-                log.debug(" Reintento cancel en 0.5s")
-                await asyncio.sleep(0.5)
+                log.debug(" Reintento cancel sin espera")
                 continue
             break
 
@@ -1675,11 +1681,12 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
         if fill_real is not None and n_resolved >= 12:
             if fill_real < 0.60:
                 log.warning(
-                    "[FILL] Fill real %.0f%% muy por debajo del modelo %.0f%% — revisar mercados o recalibrar.",
+                    "[FILL] Fill real %.0f%% muy por debajo del modelo %.0f%% — muchos single leg (solo UP o solo DN llenó). "
+                    "Puede ser liquidez/timing; revisar horario o recalibrar P_BOTH_FILL_MODEL.",
                     fill_real * 100, fill_model * 100,
                 )
                 _alert(
-                    f"⚠️ [5m] Fill real {fill_real:.0%} muy bajo (modelo {fill_model:.0%}). Revisar o recalibrar.",
+                    f"⚠️ [5m] Fill real {fill_real:.0%} muy bajo (modelo {fill_model:.0%}). Muchas patas únicas; revisar o recalibrar.",
                     "warn", "place_45_5m",
                 )
             elif fill_real > 0.95:
@@ -1805,6 +1812,9 @@ async def run():
                     _allow_disp = "∞ (max)" if clob_allow == 0.0 else f"${clob_allow:.2f}"
                     log.info("%s[AUTO-APPROVE] ✓ Allowances on-chain OK (%s) — listo para operar%s",
                              C.G, _allow_disp, C.X)
+                    # Comprobar CTF de nuevo: si sigue sin aprobar, bail/SELL fallará
+                    if wallet_address and not check_ctf_allowance(wallet_address):
+                        log.error("%s[AUTO-APPROVE] CTF sigue sin aprobar tras ensure_allowances — ejecuta: python scripts/tools/approve_allowance.py%s", C.R, C.X)
                 else:
                     log.error("%s[AUTO-APPROVE] ✗ Fallo — verifica POL gas y conexión Polygon%s", C.R, C.X)
             except Exception as _ae:
@@ -1823,19 +1833,22 @@ async def run():
             )
         else:
             log.info("Minimum: $5 balance + $5 allowance (recommended $%.0f+ for this bot). Wallet OK.", recommended)
-    # Verificar allowance CTF on-chain (necesario para SELL / bail-out).
+    # Verificar allowance CTF on-chain (necesario para SELL / bail-out). Debe estar OK desde el inicio.
     if wallet_address:
         _ctf_ok = check_ctf_allowance(wallet_address)
         if _ctf_ok:
             log.info("%sCTF allowance OK (sell/bail-out habilitado).%s", C.G, C.X)
         else:
             log.warning("%s⚠ CTF allowance NO configurado — bail-out/SELL fallarán con 'not enough allowance'.%s", C.Y, C.X)
-            log.warning("%s  Solución: python scripts/tools/approve_allowance.py%s", C.Y, C.X)
+            log.warning("%s  Solución: python scripts/tools/approve_allowance.py  (o PLACE_45_5M_AUTO_APPROVE=true y reiniciar)%s", C.Y, C.X)
+            if _auto_approve_enabled:
+                log.warning("%s  Si acabas de aprobar, reinicia el bot para que verifique de nuevo.%s", C.Y, C.X)
     ws_feed = WSBookFeed()
     btc_feed = WSBtcPriceFeed()
     placed_markets = set()
     past_markets = {}
     loop_count = 0
+    _last_auto_approve_ts: list[float] = [0.0]  # cooldown re-aprobación durante sesión
     _btc_task: asyncio.Task | None = None
 
     _write_pid_file()
@@ -2045,10 +2058,11 @@ async def run():
                 except Exception as _e:
                     err_s = str(_e).lower()
                     if _check_attempt == 0 and ("request" in err_s or "timeout" in err_s or "connection" in err_s):
-                        log.debug(" Checks órdenes/balance falló (intento 1): %s — reintento en 0.5s", type(_e).__name__)
-                        await asyncio.sleep(0.5)
+                        log.debug(" Checks órdenes/balance falló (intento 1): %s — reintento sin espera", type(_e).__name__)
                         continue
                     log.debug(" Error en checks de órdenes/balance: %s", _e)
+                    if _check_attempt > 0:
+                        _alert(f"⚠️ [5m] API órdenes/balance falló tras reintento — {type(_e).__name__}: {str(_e)[:80]}", "warn", "place_45_5m")
                     break
             try:
                 market_tokens = {mkt["up_token"], mkt["dn_token"]}
@@ -2137,8 +2151,8 @@ async def run():
             )
             # --- Colocar UP y DOWN en PARALELO (máxima velocidad para tener ambas en libro) ---
             up_id, dn_id = await asyncio.gather(
-                place_order(client, mkt["up_token"], "UP ", SHARES_UP, PRICE, fee_bps=fee_up),
-                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, PRICE, fee_bps=fee_dn),
+                place_order(client, mkt["up_token"], "UP ", SHARES_UP, ORDER_PRICE, fee_bps=fee_up),
+                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, ORDER_PRICE, fee_bps=fee_dn),
             )
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
@@ -2153,7 +2167,7 @@ async def run():
                 success_token = mkt["up_token"] if up_id else mkt["dn_token"]
                 await asyncio.sleep(0.35)  # breve pausa antes de retry
                 failed_fee_bps = await asyncio.to_thread(get_fee_rate_bps, failed_token, client)
-                retry_id = await place_order(client, failed_token, failed_label, failed_shares, PRICE, fee_bps=failed_fee_bps)
+                retry_id = await place_order(client, failed_token, failed_label, failed_shares, ORDER_PRICE, fee_bps=failed_fee_bps)
                 if retry_id:
                     placed = 2
                     log.info(" %s[ONE-SIDE] Retry OK — segunda orden colocada.%s", C.G, C.X)
@@ -2234,7 +2248,7 @@ async def run():
 
         # Barrido on-chain cada hora (Data API redeemable → on-chain; evita dejar dinero colgado)
         if HOURLY_ONCHAIN_SWEEP and (WALLET_ADDRESS or "").strip():
-            _utc = datetime.utcnow()
+            _utc = datetime.now(timezone.utc)
             _hour, _min = _utc.hour, _utc.minute
             if _min == HOURLY_SWEEP_MINUTE and _hour != last_hour_onchain_sweep:
                 last_hour_onchain_sweep = _hour
@@ -2335,10 +2349,26 @@ async def run():
 
         if loop_count % 80 == 0 and loop_count > 0:
             # fetch_positions y get_collateral en paralelo (ahorra ~300ms por summary)
-            positions, (clob_now, _) = await asyncio.gather(
+            positions, (clob_now, clob_allow_now) = await asyncio.gather(
                 fetch_positions(wallet_address),
                 get_collateral_balance_allowance(client, force=True),
             )
+            # Re-aprobación automática si allowance se agotó durante la sesión (cooldown 5 min)
+            if (
+                0 < clob_allow_now < 5.0
+                and _CONFIG_AUTO_APPROVE
+                and (time.time() - _last_auto_approve_ts[0]) > 300
+            ):
+                try:
+                    from src.utils.auto_approve import ensure_allowances
+                    _pk = _get_private_key()
+                    _ok = await ensure_allowances(_pk, log)
+                    if _ok:
+                        _last_auto_approve_ts[0] = time.time()
+                        log.info("%s[AUTO-APPROVE] Re-aprobado durante sesión (allowance < $5).%s", C.G, C.X)
+                        clob_now, clob_allow_now = await get_collateral_balance_allowance(client, force=True)
+                except Exception as _ax:
+                    log.warning("[AUTO-APPROVE] Re-aprobación en sesión falló: %s", _ax)
             _next_redeem = max(0, (REDEEM_INTERVAL or 0) - (time.time() - last_redeem_ts))
             _log_session_summary(wallet_address, positions, loop_count, _next_redeem)
             if clob_now >= 0:
