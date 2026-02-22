@@ -23,8 +23,8 @@ El fast loop **no sustituye** a arb_bot ni a place_45_5m: es otra fuente de edge
    En los logs del fast loop se ve: Momentum threshold ✔, Divergence threshold ✔, **Fee-adjusted edge ✔**, Time remaining ✔.  
    Nosotros ya tenemos “fee-adjusted” en el diseño (ARB_THRESHOLD + ARB_FEE_ESTIMATE). Podemos hacer explícito en arb_bot un bloque “Strategy validation” en log (umbral ✔, fee ✔, liquidez ✔, tiempo restante si aplica).
 
-2. **Foco en mercados BTC/ETH 5m**  
-   Nuestro **place_45_5m** ya opera en esos mercados. El fast loop confirma que son mercados muy activos. Para **arb_bot** podemos añadir (opcional) filtro por slug o tag tipo “btc-updown” / “eth-updown” si queremos priorizar esos mercados en el escaneo.
+2. **arb_bot excluye Bitcoin/crypto**  
+   Nuestro **place_45_5m** ya opera en esos mercados. El fast loop confirma que son mercados muy activos. Para **arb_bot** podemos añadir (opcional) filtro por slug o tag tipo “btc-updown” / “eth-updown” si queremos excluirlos: `ARB_EXCLUDE_BITCOIN=true` por defecto. place_45_5m opera en BTC/ETH 5m; arb_bot se centra en política, deportes, clima, etc.
 
 3. **Despliegue 24/7 (Railway u otro)**  
    Igual que ellos usan Railway: repo en GitHub → “Create a room” con el repo → variables de entorno (API keys, POLYMARKET_*, ARB_*) → deploy. Podemos documentar en el repo los pasos para desplegar **arb_bot** o **place_45_5m** en Railway (o en un VPS) para que corra cada N minutos o en loop continuo.
@@ -56,4 +56,4 @@ No es prioritario para el arb_bot actual (que es intra-market puro).
 - **arb_bot** = arbitraje **intra-market** (YES+NO ≠ 1).  
 - **place_45_5m** = trading **direccional** en 5m con Kelly y bail.
 
-Sin Clawdbot podemos: mejorar logs con validación explícita, opcionalmente filtrar arb_bot por mercados 5m, documentar despliegue (Railway/VPS) y, más adelante, plantear un módulo CEX vs Polymarket con nuestro propio código si tiene sentido.
+Sin Clawdbot hemos: mejorado logs con validación explícita ("Strategy validation: threshold ✔ fee ✔ liquidity ✔"), **excluido Bitcoin/crypto del arb_bot** (ARB_EXCLUDE_BITCOIN), documentado despliegue en Railway (`docs/DEPLOY_RAILWAY.md`) y dejado abierta una posible extensión CEX vs Polymarket en el futuro.

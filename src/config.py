@@ -145,3 +145,5 @@ ARB_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("ARB_GAMMA_HTTP_TIMEOUT", 15)))
 ARB_CLOB_HTTP_TIMEOUT = max(5, min(30, _env_int("ARB_CLOB_HTTP_TIMEOUT", 10)))
 # Solo registrar oportunidades "BUY BOTH" (sum < 1). Si false, también registra "SHORT PAR" (sum > 1).
 ARB_ONLY_BUY_BOTH = _env_bool("ARB_ONLY_BUY_BOTH", False)
+# Excluir mercados de Bitcoin/crypto (5m/15m up-down, etc.) del escaneo de arb_bot.
+ARB_EXCLUDE_BITCOIN = _env_bool("ARB_EXCLUDE_BITCOIN", True)

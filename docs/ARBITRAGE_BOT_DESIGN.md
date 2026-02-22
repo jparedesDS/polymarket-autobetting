@@ -44,6 +44,7 @@ Capturar **arbitraje intra-market** en Polymarket: cuando en un mercado binario 
 | ARB_MAX_MARKETS_PER_SCAN | Máximo mercados a escanear por ciclo | 50 |
 | ARB_MAX_USD_PER_TRADE | (Fase 2) Máximo USD por operación de arbitraje | 50 |
 | ARB_ENABLE_EXECUTION | (Fase 2) true = colocar órdenes; false = solo log | false |
+| ARB_EXCLUDE_BITCOIN | Excluir mercados Bitcoin/crypto (5m up-down, etc.) del escaneo | true |
 | ARB_TOPICS | (Opcional) Filtrar por tema: politics,sports,crypto,weather | (vacío = todos) |
 
 ---

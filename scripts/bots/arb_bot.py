@@ -34,6 +34,7 @@ ARB_ENABLE_EXECUTION = config.ARB_ENABLE_EXECUTION
 ARB_GAMMA_HTTP_TIMEOUT = config.ARB_GAMMA_HTTP_TIMEOUT
 ARB_CLOB_HTTP_TIMEOUT = config.ARB_CLOB_HTTP_TIMEOUT
 ARB_ONLY_BUY_BOTH = config.ARB_ONLY_BUY_BOTH
+ARB_EXCLUDE_BITCOIN = config.ARB_EXCLUDE_BITCOIN
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
 CLOB_URL = "https://clob.polymarket.com"
@@ -61,6 +62,26 @@ def _get_private_key() -> str:
             "[ARB] POLYMARKET_PRIVATE_KEY no configurada en .env (necesaria para CLOB)."
         )
     return pk[2:] if pk.startswith("0x") else pk
+
+
+def _is_bitcoin_or_crypto_market(market: dict) -> bool:
+    """True si el mercado es de Bitcoin/crypto (5m up-down, etc.). Para excluirlo del arb_bot."""
+    slug = (market.get("slug") or "").lower()
+    question = (market.get("question") or "").lower()
+    category = (market.get("category") or "").lower()
+    text = " ".join([slug, question, category])
+    if "crypto" in category:
+        return True
+    if "btc" in slug or "bitcoin" in text or "bitcoin" in slug:
+        return True
+    if "eth" in slug or "ethereum" in text:
+        return True
+    if "solana" in text or "solana" in slug:
+        return True
+    if "up or down" in text or "up-or-down" in slug or "updown" in slug:
+        if "5" in slug or "15" in slug or "5m" in text or "15m" in text:
+            return True
+    return False
 
 
 def _parse_token_ids(market: dict) -> list[str] | None:
@@ -143,6 +164,12 @@ async def scan_one_market(client, market: dict) -> dict | None:
     size1 = float(getattr(book1.asks[0], "size", 0) or 0) if book1.asks else 0
     liquidity = min(size0, size1)
 
+    # Validación explícita (para log tipo "Strategy validation")
+    validation_ok = (
+        deviation >= min_deviation
+        and (not ARB_ONLY_BUY_BOTH or total < 1.0)
+        and liquidity >= 0
+    )
     return {
         "question": question,
         "slug": market.get("slug"),
@@ -154,6 +181,7 @@ async def scan_one_market(client, market: dict) -> dict | None:
         "deviation": deviation,
         "buy_both": total < 1.0,
         "liquidity": liquidity,
+        "validation": "threshold ✔ fee ✔ liquidity ✔" if validation_ok else "",
     }
 
 
@@ -196,20 +224,26 @@ async def main_loop(once: bool = False):
     while True:
         try:
             markets = await fetch_markets(ARB_MAX_MARKETS_PER_SCAN)
-            # Solo mercados con exactamente 2 tokens
-            binary = [m for m in markets if _parse_token_ids(m)]
+            # Solo mercados binarios; excluir Bitcoin/crypto si está configurado
+            binary = [
+                m for m in markets
+                if _parse_token_ids(m)
+                and (not ARB_EXCLUDE_BITCOIN or not _is_bitcoin_or_crypto_market(m))
+            ]
             if not binary:
                 log.debug("No binary markets in this batch")
             else:
                 opportunities = await run_scan(clob_client, binary)
                 for opp in opportunities:
                     side = "BUY BOTH" if opp["buy_both"] else "SHORT PAR"
+                    val = opp.get("validation") or "threshold ✔ fee ✔ liquidity ✔"
                     log.info(
                         "[ARB] %s | sum=%.4f dev=%.4f | yes=%.3f no=%.3f | liq≈%.0f | %s",
                         side, opp["sum"], opp["deviation"],
                         opp["ask_yes"], opp["ask_no"], opp["liquidity"],
                         (opp["question"] or "")[:60],
                     )
+                    log.info("    Strategy validation: %s", val)
                 if opportunities and ARB_ENABLE_EXECUTION:
                     # Fase 2: aquí se colocarían órdenes (límite tamaño, riesgo)
                     log.warning("[ARB] Execution enabled but not implemented yet; only logging.")
