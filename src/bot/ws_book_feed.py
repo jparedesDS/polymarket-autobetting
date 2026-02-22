@@ -62,6 +62,9 @@ class WSBookFeed:
         self._stop_event = asyncio.Event()
         self._connected = asyncio.Event()
         self._backoff_s = 1.0
+        # Throttle DEBUG por token para no inflar logs (book/best_bid_ask cada ~15s por token)
+        self._last_debug_ts: Dict[str, float] = {}
+        self._debug_log_interval_s = 15.0
 
     @property
     def is_connected(self) -> bool:
@@ -131,6 +134,11 @@ class WSBookFeed:
             stale = [k for k in list(store.keys()) if k not in active]
             for k in stale:
                 store.pop(k, None)
+        # Limpiar throttle de DEBUG (keys: "book_<token_id>", "bba_<token_id>")
+        for key in list(self._last_debug_ts.keys()):
+            tid = key[5:] if key.startswith("book_") else (key[4:] if key.startswith("bba_") else None)
+            if tid is not None and tid not in active:
+                self._last_debug_ts.pop(key, None)
         # Mantener _token_ids en sync (solo activos)
         self._token_ids = [t for t in self._token_ids if t in active]
 
@@ -286,6 +294,9 @@ class WSBookFeed:
             self._handle_market_resolved(msg)
         elif event_type == "tick_size_change":
             pass
+        elif event_type == "last_trade_price":
+            # Polymarket envía esto muy a menudo; no lo usamos, no loguear para no inflar logs
+            pass
         elif "market" in str(msg.get("type", "")):
             pass
         else:
@@ -305,10 +316,14 @@ class WSBookFeed:
             "asks": self._normalize_levels(asks),
         }
         self._last_update_ts[asset_id] = time.time()
-        logger.debug(
-            "WS book snapshot: %s — %d bids, %d asks",
-            asset_id[:12], len(bids), len(asks),
-        )
+        _now = time.time()
+        _key = f"book_{asset_id}"
+        if _now - self._last_debug_ts.get(_key, 0) >= self._debug_log_interval_s:
+            self._last_debug_ts[_key] = _now
+            logger.debug(
+                "WS book snapshot: %s — %d bids, %d asks",
+                asset_id[:12], len(bids), len(asks),
+            )
 
     def _handle_price_change(self, msg: dict) -> None:
         """Apply incremental price_change updates to cached book."""
@@ -393,14 +408,17 @@ class WSBookFeed:
             self._best_ts[asset_id] = _now  # registrar cuándo se recibió
             # También actualiza el timestamp para evitar expiración del libro
             self._last_update_ts[asset_id] = _now
-            logger.debug(
-                "WS best_bid_ask: %s bid=%.3f ask=%.3f",
-                asset_id[:12],
-                self._best_bid.get(asset_id, 0),
-                self._best_ask.get(asset_id, 0),
-            )
+            _key = f"bba_{asset_id}"
+            if _now - self._last_debug_ts.get(_key, 0) >= self._debug_log_interval_s:
+                self._last_debug_ts[_key] = _now
+                logger.debug(
+                    "WS best_bid_ask: %s bid=%.3f ask=%.3f",
+                    asset_id[:12],
+                    self._best_bid.get(asset_id, 0),
+                    self._best_ask.get(asset_id, 0),
+                )
         except (TypeError, ValueError) as e:
-            logger.debug("WS best_bid_ask parse error: %s", e)
+            logger.warning("WS best_bid_ask parse error: %s", e)
 
     def _handle_market_resolved(self, msg: dict) -> None:
         """Dispara on_market_resolved cuando un mercado cierra.

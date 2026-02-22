@@ -67,6 +67,8 @@ class WSBtcPriceFeed:
         self._stop_event = asyncio.Event()
         self._connected = asyncio.Event()
         self._backoff_s = 1.0
+        self._last_rtds_log_ts: dict[str, float] = {}  # throttle DEBUG a cada 30s por fuente
+        self._rtds_log_interval_s = 30.0
 
     # ------------------------------------------------------------------
     # API pública
@@ -183,7 +185,7 @@ class WSBtcPriceFeed:
                         except json.JSONDecodeError:
                             pass
                         except Exception as e:
-                            logger.debug("RTDS message error: %s", e)
+                            logger.warning("RTDS message error: %s", e)
 
             except asyncio.CancelledError:
                 break
@@ -239,16 +241,21 @@ class WSBtcPriceFeed:
         except (TypeError, ValueError):
             return
 
+        now = time.time()
         if topic == "crypto_prices":
             symbol = payload.get("symbol", "")
             if symbol == BINANCE_SYMBOL:
                 self._binance_price = value
-                self._binance_ts = time.time()
-                logger.debug("RTDS Binance BTC=%.2f", value)
+                self._binance_ts = now
+                if now - self._last_rtds_log_ts.get("binance", 0) >= self._rtds_log_interval_s:
+                    self._last_rtds_log_ts["binance"] = now
+                    logger.debug("RTDS Binance BTC=%.2f", value)
 
         elif topic == "crypto_prices_chainlink":
             symbol = payload.get("symbol", "")
             if symbol == CHAINLINK_SYMBOL:
                 self._chainlink_price = value
-                self._chainlink_ts = time.time()
-                logger.debug("RTDS Chainlink BTC=%.2f", value)
+                self._chainlink_ts = now
+                if now - self._last_rtds_log_ts.get("chainlink", 0) >= self._rtds_log_interval_s:
+                    self._last_rtds_log_ts["chainlink"] = now
+                    logger.debug("RTDS Chainlink BTC=%.2f", value)

@@ -121,7 +121,21 @@ Así todas las acciones que cambian estado te devuelven al Summary con un mensaj
 
 ---
 
-## 7. Requisitos y fallos frecuentes
+## 7. Telegram y bot 5m: ¿puede interferir con compras o APIs?
+
+**No interrumpe compras.** El bot Telegram es otro proceso: no cancela órdenes ni modifica lo que hace el bot 5m. Las compras las hace solo el bot 5m.
+
+**APIs compartidas.** Telegram y el bot 5m usan la misma wallet y las mismas APIs (Polymarket CLOB, relayer, etc.):
+- **Dashboard (Summary):** Telegram hace lecturas (balance, posiciones). Son pocas llamadas al abrir el dashboard; no afectan a que una orden del 5m se ejecute.
+- **Redeem desde Telegram:** Si pulsas "Redeem" (Relayer u Onchain) mientras el bot 5m está corriendo, **ambos pueden usar el relayer/API a la vez**. El relayer tiene límite (p. ej. 25/min, 100/día). Si los dos piden redeems en el mismo minuto, es posible recibir **429 (rate limit)** en uno de los dos.
+
+**Recomendación:** Evitar usar "Redeem all" en Telegram justo cuando el bot 5m está en una pasada de redeems. Si quieres hacer redeem manual, pausa antes el bot 5m (Bots → Pause 5m) o espera a que no esté en plena pasada. El bot Telegram registra en log cuando detecta que el 5m está activo y el usuario lanza Redeem, para poder revisar si hubo 429.
+
+**Resumen:** Telegram no anula ni bloquea compras del 5m. El único riesgo es compartir límite de tasa (429) si Redeem en Telegram y redeems automáticos del 5m coinciden; se mitiga espaciando o pausando el 5m al hacer redeem manual.
+
+---
+
+## 8. Requisitos y fallos frecuentes
 
 - **`.env`**: `TELEGRAM_BOT_TOKEN` obligatorio. Opcional: `TELEGRAM_ALLOWED_CHAT_IDS`, `POLYMARKET_PRIVATE_KEY` (y Builder si usas Redeem) para que el dashboard y el redeem funcionen.
 - **Reinicio desde Telegram**: Para que "Restart" reinicie place_45 o copy_trader, hay que arrancar con **`run_all.py`** (o que los bots estén gestionados por los launchers con PID; ver README).

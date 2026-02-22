@@ -118,6 +118,33 @@ async def _send_or_update_dashboard(bot, chat_id: int, text: str, reply_markup) 
     _dashboard_message_ids[chat_id] = msg.message_id
 
 
+async def _resend_dashboard_as_last_message(bot, chat_id: int) -> None:
+    """Reenvía el dashboard como mensaje nuevo al final del chat (y borra el anterior).
+    Así las alertas quedan detrás (arriba) y el menú principal siempre al final."""
+    old_id = _dashboard_message_ids.get(chat_id)
+    try:
+        text = await build_dashboard_text_async()
+    except Exception as e:
+        log.exception("resend dashboard después de alerta")
+        text = f"{E['chart']} **Dashboard**\n\n{E['warn']} Error: {_escape_md(str(e))}"
+    safe_text = _tg_safe(text)
+    if old_id is not None:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=old_id)
+        except Exception as e:
+            err = str(e).lower()
+            if "message to delete not found" not in err and "message can't be deleted" not in err:
+                log.debug("No se pudo borrar mensaje dashboard anterior: %s", err[:80])
+        _dashboard_message_ids.pop(chat_id, None)
+    msg = await bot.send_message(
+        chat_id=chat_id,
+        text=safe_text,
+        reply_markup=main_keyboard(),
+        parse_mode="Markdown",
+    )
+    _dashboard_message_ids[chat_id] = msg.message_id
+
+
 # --- Config ---
 DATA_API = "https://data-api.polymarket.com"
 POSITIONS_URL = f"{DATA_API}/positions"
@@ -215,15 +242,19 @@ def _read_session_5m() -> dict | None:
     """Lee el último estado de sesión del bot 5m (data/session_5m.json).
 
     Devuelve dict con session_start_bal, clob_bal, gain_estimate, ts
-    o None si el fichero no existe / está desactualizado (>15 min).
+    o None si el fichero no existe / está corrupto / desactualizado (>15 min).
     """
     try:
-        data = json.loads(SESSION_5M_FILE.read_text(encoding="utf-8"))
-        # Descartar si el fichero tiene más de 15 minutos (bot parado)
+        raw = SESSION_5M_FILE.read_text(encoding="utf-8")
+        data = json.loads(raw)
         if time.time() - float(data.get("ts", 0)) > 900:
             return None
         return data
-    except Exception:
+    except json.JSONDecodeError as e:
+        log.warning("[SESSION] session_5m.json corrupto o a medias: %s — ignorando hasta próximo guardado", str(e)[:80])
+        return None
+    except Exception as e:
+        log.debug("[SESSION] Error leyendo session_5m.json: %s", str(e)[:80])
         return None
 
 
@@ -251,7 +282,11 @@ def _ensure_tg_session(clob_bal: float) -> float:
         pid = _current_bot_pid()
         stored: dict = {}
         if _TG_SESSION_FILE.exists():
-            stored = json.loads(_TG_SESSION_FILE.read_text(encoding="utf-8"))
+            try:
+                stored = json.loads(_TG_SESSION_FILE.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as _e:
+                log.warning("[TG-SESSION] tg_session_5m.json corrupto: %s — reiniciando sesión", str(_e)[:60])
+                stored = {}
 
         stored_pid = stored.get("pid")
         start_bal  = float(stored.get("start_bal", 0.0))
@@ -261,10 +296,10 @@ def _ensure_tg_session(clob_bal: float) -> float:
 
         # PID nuevo o sin fichero → inicializar con el balance actual
         if clob_bal > 0:
-            _TG_SESSION_FILE.write_text(
-                json.dumps({"pid": pid, "start_bal": clob_bal, "ts": time.time()}),
-                encoding="utf-8",
-            )
+            _TG_SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _TG_SESSION_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"pid": pid, "start_bal": clob_bal, "ts": time.time()}), encoding="utf-8")
+            tmp.replace(_TG_SESSION_FILE)
             log.info("[TG-SESSION] Nueva sesión detectada (PID %s): start_bal=$%.2f", pid, clob_bal)
             return clob_bal
     except Exception as _e:
@@ -644,36 +679,32 @@ async def build_dashboard_text_async() -> str:
     # ── RENDIMIENTO ───────────────────────────────────────────────────────────
     roi_lines = []
 
-    # ROI de sesión: prioridad al fichero escrito por el bot (datos exactos); si no
-    # existe o es stale, Telegram rastrea el PID para detectar reinicios y guarda
-    # el balance CLOB en ese momento como inicio de sesión.
+    # ROI de sesión: mismo criterio que Session Summary del bot 5m.
+    # Total = CLOB + posiciones; G/P = Total actual − inicio (inicio = CLOB al arranque del bot).
     _sess = _read_session_5m()
     if _sess is not None:
-        # Camino óptimo: el bot está corriendo con código nuevo y escribe session_5m.json
         _start = float(_sess.get("session_start_bal", 0))
-        _cur   = float(_sess.get("clob_bal", 0)) if float(_sess.get("clob_bal", 0)) > 0 else clob_bal
         _gain  = float(_sess.get("gain_estimate", 0))
     elif clob_bal > 0:
-        # Fallback: el bot no escribe session_5m.json (versión anterior) pero Telegram
-        # puede rastrear el inicio de sesión via PID y balance CLOB en vivo.
         _start = _ensure_tg_session(clob_bal)
-        _cur   = clob_bal
         _gain  = 0.0
     else:
         _start = 0.0
-        _cur   = 0.0
         _gain  = 0.0
 
-    if _start > 0 and _cur >= 0:
-        _ses_pnl = _cur - _start
+    # Total actual = CLOB + valor posiciones (como en Session Summary)
+    _total_now = _clob + total_value if _clob >= 0 else total_value
+    if _start > 0 and _total_now >= 0:
+        _ses_pnl = _total_now - _start
         _ses_pct = 100.0 * _ses_pnl / _start
-        _arr = "▲" if _ses_pct >= 0 else "▼"
-        _sgn = "+" if _ses_pct >= 0 else ""
-        _gain_s = f"  ({format_usd(_gain, signed=True)} redeems)" if _gain > 0 else ""
+        _arr = "▲" if _ses_pnl >= 0 else "▼"
+        _sgn = "+" if _ses_pnl >= 0 else ""
+        _gp_label = "G/P:"
+        _gain_s = f"  _(redeems {format_usd(_gain, signed=True)})_" if _gain != 0 else ""
         roi_lines.append(
             f"  {_arr} Esta sesión   "
-            f"*{_escape_md(format_usd(_ses_pnl, signed=True))}* ({_sgn}{_ses_pct:.1f}%){_gain_s}"
-            f"\n    inicio {_escape_md(format_usd(_start))} · CLOB {_escape_md(format_usd(_cur))}"
+            f"*{_gp_label} {_escape_md(format_usd(_ses_pnl, signed=True))}* ({_sgn}{_ses_pct:.1f}%){_gain_s}"
+            f"\n    inicio {_escape_md(format_usd(_start))} · Total {_escape_md(format_usd(_total_now))}  _(CLOB + pos)_"
         )
 
     if roi_24h_pct is not None:
@@ -985,6 +1016,9 @@ def _read_fill_stats_from_log() -> str:
     bot_5m_log = LOG_DIR / f"bot_5m_{today}.log"
     place_45_log = LOG_DIR / "place_45.log"
 
+    _TAIL_BYTES = 6000   # solo cola del log (evita leer archivos enormes y ralentizar)
+    _MAX_FILL_LINES = 10  # últimas N líneas relevantes
+
     def _read_one_log(log_path: Path, is_5m: bool) -> list[str]:
         if not log_path.exists():
             return []
@@ -992,13 +1026,11 @@ def _read_fill_stats_from_log() -> str:
             with open(log_path, encoding="utf-8", errors="replace") as f:
                 f.seek(0, 2)
                 size = f.tell()
-                f.seek(max(0, size - 8000))
+                f.seek(max(0, size - _TAIL_BYTES))
                 tail = f.read()
         except Exception:
             return []
         lines = tail.splitlines()
-        # 5m: SESSION SUMMARY [5m], FILL_SUMMARY, Fill real, PAR COMPLETO, Redeem, etc.
-        # 15m: FILL STATS, FILL_SUMMARY, PAR COMPLETO, SINGLE LEG, BAIL-OUT
         if is_5m:
             fill_lines = [l for l in lines if "SESSION SUMMARY [5m]" in l or "FILL_SUMMARY" in l
                           or "Fill real:" in l or "PAR COMPLETO" in l or "SINGLE LEG" in l or "BAIL-OUT" in l
@@ -1006,7 +1038,7 @@ def _read_fill_stats_from_log() -> str:
         else:
             fill_lines = [l for l in lines if "FILL STATS" in l or "FILL_SUMMARY" in l
                           or "PAR COMPLETO" in l or "SINGLE LEG" in l or "BAIL-OUT" in l]
-        return fill_lines[-12:] if fill_lines else []
+        return fill_lines[-_MAX_FILL_LINES:] if fill_lines else []
 
     def _format_section(label: str, log_name: str, fill_lines: list) -> str:
         if not fill_lines:
@@ -1759,12 +1791,19 @@ async def button(update, context):
 
     if data == "redeem_relayer":
         await query.answer()
+        # Aviso si el bot 5m está activo: comparten API/wallet → posible 429 si ambos redeems a la vez
+        _pid_5m = _current_bot_pid()
+        if _pid_5m is not None:
+            log.info("[REDEEM] Bot 5m activo (PID %s) — usuario lanzó Redeem desde Telegram; posible límite de tasa compartido", _pid_5m)
         redeem_script = os.path.join(PROJECT_ROOT, "scripts", "redeem", "redeem_manual.py")
         await _run_redeem_and_respond(redeem_script, [], "Relayer")
         return
 
     if data == "redeem_onchain":
         await query.answer()
+        _pid_5m = _current_bot_pid()
+        if _pid_5m is not None:
+            log.info("[REDEEM] Bot 5m activo (PID %s) — usuario lanzó Redeem Onchain desde Telegram", _pid_5m)
         onchain_script = os.path.join(PROJECT_ROOT, "scripts", "redeem", "redeem_manual_onchain.py")
         await _run_redeem_and_respond(onchain_script, ["--all"], "Onchain")
         return
@@ -1914,12 +1953,18 @@ def main():
                         except Exception:
                             pass
                     await asyncio.sleep(0.35)
-                # Tras enviar alertas, programar un solo envío del dashboard en N segundos (evitar spam: no reprogramar si ya hay uno pendiente)
-                if pending and getattr(context.application, "job_queue", None) is not None:
-                    if _summary_follow_up_job[0] is None:
-                        _summary_follow_up_job[0] = context.application.job_queue.run_once(
-                            _send_summary_follow_up, _summary_after_alert_sec, name="summary_after_alert"
-                        )
+                # Reenviar el dashboard como último mensaje para que las alertas queden detrás (menú principal siempre al final)
+                for cid in _alert_chat_ids:
+                    try:
+                        await _resend_dashboard_as_last_message(context.bot, cid)
+                    except Exception as e:
+                        log.debug("Resend dashboard tras alerta: %s", str(e)[:80])
+                    await asyncio.sleep(0.2)
+                # Opcional: refrescar de nuevo el dashboard en N segundos (actualiza datos)
+                if getattr(context.application, "job_queue", None) is not None and _summary_follow_up_job[0] is None:
+                    _summary_follow_up_job[0] = context.application.job_queue.run_once(
+                        _send_summary_follow_up, _summary_after_alert_sec, name="summary_after_alert"
+                    )
 
             if getattr(app, "job_queue", None) is not None:
                 app.job_queue.run_repeating(_send_pending_alerts, interval=15, first=10,

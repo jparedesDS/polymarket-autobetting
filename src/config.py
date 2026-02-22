@@ -51,7 +51,7 @@ def _env_float_5m(key_5m: str, key_15m: str, default: float) -> float:
 
 # Presupuesto y mercados: 0 = Kelly (respeta backtest/Monte Carlo); >0 = apuesta fija por mercado (ej. 12)
 PLACE_45_5M_MAX_BUDGET_PER_MARKET = _env_float("PLACE_45_5M_MAX_BUDGET_PER_MARKET", 0.0)
-PLACE_45_5M_MAX_MARKETS = max(1, _env_int("PLACE_45_5M_MAX_MARKETS", 4))
+PLACE_45_5M_MAX_MARKETS = max(1, _env_int("PLACE_45_5M_MAX_MARKETS", 2))
 
 # Kelly (0.11 = backtest 5m fill 70% bail 0.68 → P95 DD < 20%; 4 mercados = 44% exposición)
 PLACE_45_5M_KELLY_ENABLED = _env_bool("PLACE_45_5M_KELLY_ENABLED", True)
@@ -65,6 +65,9 @@ PLACE_45_5M_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_5M_P_BO
 PLACE_45_5M_SESSION_STOP_LOSS_PCT = _env_float("PLACE_45_5M_SESSION_STOP_LOSS_PCT", 0.0)
 PLACE_45_5M_MIN_BAIL_BID = max(0.0, _env_float_5m("PLACE_45_5M_MIN_BAIL_BID", "PLACE_45_MIN_BAIL_BID", 0.04))
 
+# Ventana de mercados 5m a rastrear (segundos hacia atrás). 7200 = 2h = 24 mercados = 48 tokens WS.
+# Reducir (ej. 3600 = 1h → 24 tokens) si quieres menos suscripciones WS; asegura poder redeem posiciones antiguas.
+PLACE_45_5M_PAST_MARKETS_WINDOW_SECONDS = max(300, min(86400, _env_int("PLACE_45_5M_PAST_MARKETS_WINDOW_SECONDS", 7200)))
 # Redeem e intervalos (velocidad/APIs: mismos valores que antes, solo centralizados)
 PLACE_45_5M_MAX_REDEEMS_PER_RUN = max(0, _env_int("PLACE_45_5M_MAX_REDEEMS_PER_RUN", 5))
 _relay_delay = _env_float("PLACE_45_5M_RELAYER_DELAY_BETWEEN_REDEEMS", -1.0)
@@ -92,8 +95,8 @@ PLACE_45_5M_HOURLY_ONCHAIN_SWEEP = _env_bool("PLACE_45_5M_HOURLY_ONCHAIN_SWEEP",
 PLACE_45_5M_HOURLY_SWEEP_MINUTE = max(0, min(59, _env_int("PLACE_45_5M_HOURLY_SWEEP_MINUTE", 0)))
 
 # Reserva y auto-approve
-PLACE_45_5M_MIN_WALLET_RESERVE = max(1.0, min(1000.0, _env_float("PLACE_45_5M_MIN_WALLET_RESERVE", 50.0)))
-PLACE_45_5M_AUTO_APPROVE = _env_bool("PLACE_45_5M_AUTO_APPROVE", False)
+PLACE_45_5M_MIN_WALLET_RESERVE = max(1.0, min(1000.0, _env_float("PLACE_45_5M_MIN_WALLET_RESERVE", 10.0)))
+PLACE_45_5M_AUTO_APPROVE = _env_bool("PLACE_45_5M_AUTO_APPROVE", True)
 # Desviación por fee: reducir limit price en este % para que coste efectivo (post-fee) ≈ PRICE. 0 = desactivado. Ej: 0.015 = 1.5%.
 PLACE_45_5M_FEE_ADJUST_PCT = max(0.0, min(0.05, _env_float("PLACE_45_5M_FEE_ADJUST_PCT", 0.0)))
 
@@ -130,3 +133,15 @@ PLACE_45_FEE_ADJUST_PCT = max(0.0, min(0.05, _env_float("PLACE_45_FEE_ADJUST_PCT
 # --- Telegram ---
 TELEGRAM_BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN")
 TELEGRAM_ALLOWED_CHAT_IDS = _env("TELEGRAM_ALLOWED_CHAT_IDS")
+
+# --- Bot arbitraje (arb_bot.py). No modifica place_45_5m ni telegram_bot. ---
+ARB_THRESHOLD = max(0.005, min(0.10, _env_float("ARB_THRESHOLD", 0.02)))
+ARB_FEE_ESTIMATE = max(0.0, min(0.05, _env_float("ARB_FEE_ESTIMATE", 0.01)))
+ARB_SCAN_INTERVAL_SECONDS = max(5, min(120, _env_int("ARB_SCAN_INTERVAL_SECONDS", 10)))
+ARB_MAX_MARKETS_PER_SCAN = max(10, min(200, _env_int("ARB_MAX_MARKETS_PER_SCAN", 50)))
+ARB_MAX_USD_PER_TRADE = max(5.0, min(1000.0, _env_float("ARB_MAX_USD_PER_TRADE", 50.0)))
+ARB_ENABLE_EXECUTION = _env_bool("ARB_ENABLE_EXECUTION", False)
+ARB_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("ARB_GAMMA_HTTP_TIMEOUT", 15)))
+ARB_CLOB_HTTP_TIMEOUT = max(5, min(30, _env_int("ARB_CLOB_HTTP_TIMEOUT", 10)))
+# Solo registrar oportunidades "BUY BOTH" (sum < 1). Si false, también registra "SHORT PAR" (sum > 1).
+ARB_ONLY_BUY_BOTH = _env_bool("ARB_ONLY_BUY_BOTH", False)

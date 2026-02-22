@@ -56,6 +56,7 @@ from src.config import (
     PLACE_45_5M_MIN_WALLET_RESERVE as MIN_WALLET_RESERVE,
     PLACE_45_5M_AUTO_APPROVE as _CONFIG_AUTO_APPROVE,
     PLACE_45_5M_FEE_ADJUST_PCT as FEE_ADJUST_PCT,
+    PLACE_45_5M_PAST_MARKETS_WINDOW_SECONDS as PAST_MARKETS_WINDOW_SECONDS,
     TELEGRAM_ALLOWED_CHAT_IDS,
 )
 from src.bot.colores import C
@@ -604,9 +605,19 @@ def _write_session_data(clob_bal: float) -> None:
     try:
         SESSION_DATA_FILE.parent.mkdir(exist_ok=True)
         tmp = SESSION_DATA_FILE.with_suffix(".tmp")
-        tmp.write_text(_json.dumps(payload), encoding="utf-8")
-        tmp.replace(SESSION_DATA_FILE)
-        _last_session_write_ts = now_m
+        data = _json.dumps(payload)
+        for attempt in range(3):
+            try:
+                tmp.write_text(data, encoding="utf-8")
+                tmp.replace(SESSION_DATA_FILE)
+                _last_session_write_ts = now_m
+                break
+            except (PermissionError, OSError) as e:
+                if getattr(e, "winerror", None) == 5 or getattr(e, "errno", None) in (5, 13):
+                    if attempt < 2:
+                        time.sleep(0.15 * (attempt + 1))
+                        continue
+                raise
     except Exception as e:
         log.warning("[SESSION] Error guardando session_5m.json: %s — Telegram puede mostrar datos desactualizados", str(e)[:100])
 
@@ -637,10 +648,12 @@ async def place_order(client, token_id: str, side_label: str, shares: float, pri
     expiration = int(time.time()) + 3600
     if fee_bps is None:
         fee_bps = get_fee_rate_bps(token_id, client)
+    # Enviar tamaño entero (10, 9, …) para evitar partial fill con decimales (ej. 9.9 vs 10)
+    size_send = float(max(1, int(round(shares))))
     order_args = OrderArgs(
         token_id=token_id,
         price=price,
-        size=round(shares, 1),
+        size=size_send,
         side=BUY,
         expiration=expiration,
         fee_rate_bps=fee_bps,
@@ -653,12 +666,12 @@ async def place_order(client, token_id: str, side_label: str, shares: float, pri
             result = await asyncio.to_thread(client.post_order, signed, OrderType.GTD)
             oid = result.get("orderID", result.get("id", ""))
             if oid:
-                cost = shares * price
+                cost = size_send * price
                 SESSION_STATS["orders_placed"] += 1
                 SESSION_STATS["total_cost_estimate"] += cost
                 retry_s = f" (retry {_attempt})" if _attempt else ""
                 log.info(" %s[BUY]%s %s %.0f @ %.2f [%s] cost=%s%s",
-                         C.G, C.X, side_label, shares, price, oid[:12], format_usd(cost), retry_s)
+                         C.G, C.X, side_label, size_send, price, oid[:12], format_usd(cost), retry_s)
                 return oid
             else:
                 SESSION_STATS["orders_failed"] += 1
@@ -1599,6 +1612,55 @@ def _merge_positions(positions: list, slug_prefix: str = "btc-updown-5m") -> lis
     return list(by_cid.values())
 
 
+def _tokens_for_markets_with_position(past_markets: dict, pos_cache: dict[str, dict]) -> list[str]:
+    """Tokens WS a los que suscribirse: solo mercados donde tenemos posición (bail + línea de ciclo)."""
+    out: list[str] = []
+    for info in past_markets.values():
+        cid = (info.get("conditionId") or info.get("condition_id") or "").strip()
+        if not cid:
+            continue
+        data = pos_cache.get(cid, {})
+        if (data.get("up_shares") or 0) + (data.get("dn_shares") or 0) <= 0:
+            continue
+        if info.get("up_token"):
+            out.append(info["up_token"])
+        if info.get("dn_token"):
+            out.append(info["dn_token"])
+    return out
+
+
+def _build_cycle_line_position_cache(positions: list, past_markets: dict, slug_prefix: str = "btc-updown-5m") -> dict[str, dict]:
+    """Construye cache cid -> { up_shares, dn_shares, value } para la línea de ciclo (nuestras posiciones por mercado)."""
+    cid_to_tokens: dict[str, tuple[str, str]] = {}
+    for info in past_markets.values():
+        cid = (info.get("conditionId") or info.get("condition_id") or "").strip()
+        up_tok = info.get("up_token", "")
+        dn_tok = info.get("dn_token", "")
+        if cid and (up_tok or dn_tok):
+            cid_to_tokens[cid] = (up_tok, dn_tok)
+    out: dict[str, dict] = {}
+    for p in positions:
+        mslug = (p.get("marketSlug") or p.get("market_slug") or p.get("slug") or "").lower()
+        if slug_prefix and not mslug.startswith(slug_prefix):
+            continue
+        cid = (p.get("conditionId") or p.get("condition_id") or "").strip()
+        if cid not in cid_to_tokens:
+            continue
+        up_tok, dn_tok = cid_to_tokens[cid]
+        asset = (p.get("assetId") or p.get("asset") or p.get("tokenID") or "").strip()
+        size = float(p.get("size") or 0)
+        val = _position_value_usd(p)
+        if cid not in out:
+            out[cid] = {"up_shares": 0.0, "dn_shares": 0.0, "value": 0.0}
+        if asset == up_tok:
+            out[cid]["up_shares"] += size
+            out[cid]["value"] += val
+        elif asset == dn_tok:
+            out[cid]["dn_shares"] += size
+            out[cid]["value"] += val
+    return out
+
+
 def _position_value_usd(p: dict) -> float:
     """Valor en USD de una posición: currentValue o size * avgPrice."""
     try:
@@ -1735,10 +1797,10 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
                     "info", "place_45_5m",
                 )
 
-    # ── POSICIONES ABIERTAS (shares, inversión, valor actual) ─────────────────
+    # ── POSICIONES ABIERTAS (shares = UP+DN por mercado, inversión, valor actual) ─
     if merged:
         _sect("Posiciones abiertas")
-        _bl(f"   {C.B}{'Mercado':<14}  {'Shares':>6}  {'Inversión':>10}  {'Valor':>10}{C.X}")
+        _bl(f"   {C.B}{'Mercado':<14}  {'Sh(Σ)':>6}  {'Inversión':>10}  {'Valor':>10}{C.X}")
         _bl(f"   {'─' * 14}  {'─' * 6}  {'─' * 10}  {'─' * 10}")
         for m in merged[:8]:
             slot = _short_market_title(m["title"])
@@ -1945,16 +2007,16 @@ async def run():
     ws_feed.on_market_resolved = _on_market_resolved
 
     now = int(time.time())
-    log.info("%sScanning recent 5m markets for redemption...%s", C.B, C.X)
-    # Recopilar todos los timestamps a escanear
+    log.info("%sScanning recent 5m markets for redemption (window=%ds)...%s", C.B, PAST_MARKETS_WINDOW_SECONDS, C.X)
+    # Recopilar todos los timestamps a escanear (ventana configurable: default 2h → 24 mercados → 48 tokens WS)
     _scan_ts_list: list[int] = []
     _s = REF_EPOCH
-    while _s < now - 7200:
+    while _s < now - PAST_MARKETS_WINDOW_SECONDS:
         _s += MARKET_INTERVAL
     while _s < now:
         _scan_ts_list.append(_s)
         _s += MARKET_INTERVAL
-    # Lanzar todas las llamadas get_market_info EN PARALELO (antes: ~24×200ms = 4.8s secuencial)
+    # Lanzar todas las llamadas get_market_info EN PARALELO
     async def _safe_mkt(slug: str) -> dict | None:
         try:
             return await get_market_info(slug)
@@ -1975,17 +2037,8 @@ async def run():
             placed_markets.add(_scan_t)
     log.info("%sFound %d 5m market(s) to track (redemption).%s\n", C.B, len(past_markets), C.X)
 
-    # Iniciar WS con tokens de past_markets para tener precios desde el arranque (posiciones sesión anterior, etc.)
-    _init_tokens: list[str] = []
-    for _pm_info in past_markets.values():
-        if _pm_info.get("up_token"):
-            _init_tokens.append(_pm_info["up_token"])
-        if _pm_info.get("dn_token"):
-            _init_tokens.append(_pm_info["dn_token"])
-    if _init_tokens:
-        await ws_feed.start(_init_tokens)
-
     last_ws_prices = {}
+    _cycle_line_pos_cache: dict[str, dict] = {}  # cid -> { up_shares, dn_shares, value }; se actualiza cada 20 ciclos
     last_redeem_ts = 0.0
     last_hour_onchain_sweep: int | None = None  # UTC hour del último barrido on-chain horario
     clob_bal = -1.0  # balance CLOB; se actualiza cada 80 ciclos o al revisar órdenes
@@ -1995,6 +2048,21 @@ async def run():
             clob_bal = _bal
     except Exception as _e:
         log.debug(" Balance CLOB inicial no disponible: %s", _e)
+    try:
+        _init_pos = await fetch_positions(wallet_address)
+        _cycle_line_pos_cache.update(_build_cycle_line_position_cache(_init_pos, past_markets))
+    except Exception as _e:
+        log.debug(" Caché posiciones ciclo: %s", _e)
+    # Inicio: todos los tokens de la ventana (por si falta algo por redeem de sesiones anteriores)
+    _init_tokens = []
+    for _pm_info in past_markets.values():
+        if _pm_info.get("up_token"):
+            _init_tokens.append(_pm_info["up_token"])
+        if _pm_info.get("dn_token"):
+            _init_tokens.append(_pm_info["dn_token"])
+    if _init_tokens:
+        await ws_feed.start(_init_tokens)
+        log.info("%sWS: %d token(s) al inicio (ventana completa, por redeem pendiente).%s", C.B, len(_init_tokens), C.X)
 
     while True:
         if os.path.exists(PAUSE_FILE):
@@ -2011,7 +2079,7 @@ async def run():
         # Limpiar diccionarios al inicio del ciclo con el `now` fresco.
         # No quitar de past_markets los que aún no están redeemed/bailed, para no perder
         # mercados que el relayer no pudo reclamar y sí podrían ir on-chain después.
-        _cutoff_now = now - 7200
+        _cutoff_now = now - PAST_MARKETS_WINDOW_SECONDS
         _cutoff_keep_pending = now - 86400 * 2  # 2 días: límite para pendientes (evitar dict infinito)
         def _keep_past(ts: int, v: dict) -> bool:
             if ts > _cutoff_now:
@@ -2023,16 +2091,10 @@ async def run():
         placed_markets = {ts for ts in placed_markets if ts > _cutoff_now}
         last_ws_prices = {ts: v for ts, v in last_ws_prices.items() if ts > _cutoff_now}
 
-        # Limpiar tokens obsoletos del WS y suscribir a tokens de past_markets para que
-        # last_ws_prices se llene (evita "mercados redeem sin precios WS" con posiciones de sesión anterior).
-        # Se llama cada 80 ciclos (~20s) para no bloquear el ciclo.
+        # WS: solo mercados con posición (bail + línea de ciclo). Redeem no necesita libro.
+        # Cada 80 ciclos actualizar suscripciones por si cambió el cache de posiciones.
         if loop_count % 80 == 0:
-            _active_tokens: list[str] = []
-            for _pm_info in past_markets.values():
-                if _pm_info.get("up_token"):
-                    _active_tokens.append(_pm_info["up_token"])
-                if _pm_info.get("dn_token"):
-                    _active_tokens.append(_pm_info["dn_token"])
+            _active_tokens = _tokens_for_markets_with_position(past_markets, _cycle_line_pos_cache)
             ws_feed.cleanup_tokens(_active_tokens)
             if _active_tokens and ws_feed.is_connected:
                 await ws_feed.subscribe(_active_tokens)
@@ -2378,7 +2440,8 @@ async def run():
                 last_ws_prices[ts] = (up_ask, dn_ask)
 
         loop_count += 1
-        # Línea corta UP/DN + CLOB cada ciclo (~3 s con LOOP_INTERVAL=3)
+        # Línea corta: UP/DN = precios (best ask) del mercado, no nuestras shares; S = UP+DN
+        # En mercados resueltos: ganador≈1.00, perdedor≈0.01 → no “equilibrado” es normal
         _cb = clob_bal if clob_bal >= 0 else 0.0  # type: ignore[name-defined]
         _write_session_data(_cb)
         parts: list[str] = []
@@ -2387,37 +2450,42 @@ async def run():
             _lbl = _short_market_title(_raw_title) if _raw_title else (
                 lambda _dt: f"{_dt.hour%12 or 12}:{_dt.minute:02d}{'PM' if _dt.hour>=12 else 'AM'}"
             )(datetime.fromtimestamp(_ts_k))
-            _u = f"{_up_p:.3f}" if _up_p else " -- "
-            _d = f"{_dn_p:.3f}" if _dn_p else " -- "
-            _sum = (_up_p or 0) + (_dn_p or 0)
-            _sig = (f"  {C.G}<<<{C.X}" if _sum > 0 and _sum < 0.92
-                    else f"  {C.Y}<{C.X}" if _sum > 0 and _sum < 0.97
-                    else "")
-            parts.append(
-                f"{C.B}{_lbl}{C.X}  UP {C.Y}{_u}{C.X}  DN {C.Y}{_d}{C.X}"
-                f"  S={_sum:.3f}{_sig}"
-            )
+            _cid = past_markets.get(_ts_k, {}).get("condition_id", "")
+            _pos = _cycle_line_pos_cache.get(_cid, {}) if _cid else {}
+            _us = _pos.get("up_shares", 0) or 0
+            _ds = _pos.get("dn_shares", 0) or 0
+            _sh = _us + _ds
+            _val = _pos.get("value", 0) or 0
+            _inv = _sh * PRICE  # lo invertido (coste)
+            _win = _val >= _inv
+            _arr = "▲" if _win else "▼"
+            _arr_col = C.G if _win else C.R
+            _part = f"{C.B}{_lbl}{C.X}  {C.B}|{C.X}  ↳ UP {_us:.0f} DN {_ds:.0f} Sh(Σ)={_sh:.0f}  {C.B}|{C.X}  ({format_usd(_inv)}) {_arr_col}{_arr}{C.X} {format_usd(_val)}"
+            parts.append(_part)
         mkt_str = (
             f"  {C.B}|{C.X}  ".join(parts)
             if parts
             else (f"{C.B}(sin posiciones aún){C.X}" if not past_markets else f"{C.B}(mercados redeem sin precios WS){C.X}")
         )
-        # ROI de sesión: comparado con el balance al arrancar (no baseline histórico)
+        # Balance sesión: Total = CLOB + posiciones (como en Session Summary). G/P = ganancia/pérdida real.
+        _pos_val_sum = sum(m.get("value", 0) or 0 for m in _cycle_line_pos_cache.values())
+        _total_now = _cb + _pos_val_sum
         if _session_start_bal > 0:
-            _gain_est = SESSION_STATS.get("total_gain_estimate", 0.0)
-            _ses_pct  = (_cb - _session_start_bal) / _session_start_bal * 100
-            _ses_col  = C.G if _ses_pct >= 0 else C.R
-            _gain_col = C.G if _gain_est > 0 else (C.X if _gain_est == 0 else C.R)
-            _sign = "+" if _gain_est >= 0 else "-"
+            _gp = _total_now - _session_start_bal
+            _ses_pct  = 100.0 * _gp / _session_start_bal
+            _ses_col  = C.G if _gp >= 0 else C.R
+            _gp_sign = "+" if _gp >= 0 else "-"
+            _gp_col = C.G if _gp >= 0 else C.R
             _roi_str  = (
-                f"  {_ses_col}{'▲' if _ses_pct >= 0 else '▼'}"
-                f"{'+' if _ses_pct >= 0 else ''}{_ses_pct:.1f}%{C.X}"
-                f"  {_gain_col}({_sign}${abs(_gain_est):.2f}){C.X}"
+                f"  {C.B}|{C.X}  {C.Y}CLOB {format_usd(_cb)}{C.X}  Pos {format_usd(_pos_val_sum)}{C.X}"
+                f"  {_ses_col}{'▲' if _gp >= 0 else '▼'}"
+                f"{'+' if _gp >= 0 else ''}{_ses_pct:.1f}%{C.X}"
+                f"  ({_gp_col}G/P: {_gp_sign}{format_usd(abs(_gp))}{C.X})"
             )
         else:
-            _roi_str = ""
-        log.info("%s#%d [5m]%s  %s  %sCLOB $%.2f%s%s",
-                 C.B, loop_count, C.X, mkt_str, C.Y, _cb, C.X, _roi_str)
+            _roi_str = f"  {C.B}|{C.X}  {C.Y}CLOB {format_usd(_cb)}{C.X}  Pos {format_usd(_pos_val_sum)}{C.X}"
+        log.info("%s#%d [5m]%s  %s%s",
+                 C.B, loop_count, C.X, mkt_str, _roi_str)
 
         # SESSION SUMMARY cada 20 ciclos (~60 s con LOOP_INTERVAL=3) — menos caja grande
         if loop_count % 20 == 0 and loop_count > 0:
@@ -2426,6 +2494,8 @@ async def run():
                 fetch_positions(wallet_address),
                 get_collateral_balance_allowance(client, force=True),
             )
+            _cycle_line_pos_cache.clear()
+            _cycle_line_pos_cache.update(_build_cycle_line_position_cache(positions, past_markets))
             # Re-aprobación automática si allowance se agotó durante la sesión (cooldown 5 min)
             if (
                 0 < clob_allow_now < 5.0
