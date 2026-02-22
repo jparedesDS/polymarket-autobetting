@@ -78,6 +78,27 @@ Con **LOOP_INTERVAL_SECONDS=0.25** (4 ciclos/s) y un solo bot 5m, el uso de CLOB
 
 ---
 
+## ¿El spam a la API puede bloquear y generar one-leg?
+
+**Sí, en un caso concreto.** Si el CLOB devuelve **429 (rate limit)** y el fallo ocurre en la **segunda orden** (DOWN) después de que la primera (UP) ya se colocó:
+
+1. El bot reintenta la segunda orden con backoff (2 s, 2.5 s). Durante esos ~4–5 s la primera orden puede **llenarse** en el libro.
+2. Si UP llena antes de que podamos colocar DN, al final tenemos **one-leg** (solo UP). El bot intenta cancelar la orden de UP si DN falla, pero si UP ya no está LIVE (porque se llenó), el cancel no hace nada y la posición queda one-sided.
+
+**Mitigaciones ya en el código:**
+
+| Medida | Dónde | Efecto |
+|--------|--------|--------|
+| **ORDER_SIDES_DELAY (1.5 s)** | Entre UP y DN | Espacia las dos órdenes; menos pico de requests. |
+| **Depth check (WS + REST)** | Antes de colocar | Si un lado tiene liquidez y el otro no, se salta el mercado. |
+| **Backoff 429 (2 s, 2.5 s)** | place_order | No saturar el CLOB en reintentos. |
+| **Cancel si solo 1 colocada** | Tras retry fallido | Si DN falla, se cancela UP; solo falla si UP ya llenó. |
+| **Cachés (órdenes 3 s, balance 8 s, market 20 s)** | Loop | Menos llamadas por ciclo. |
+
+**Recomendación:** mantener **LOOP_INTERVAL_SECONDS=3** y **ORDER_SIDES_DELAY_SECONDS=1.5** en 5m. Para redeems, ver [EVITAR_429_RELAYER.md](EVITAR_429_RELAYER.md).
+
+---
+
 ## ¿Estamos al máximo de velocidad?
 
 **Sí, en la práctica.** Con `PLACE_45_5M_LOOP_INTERVAL_SECONDS=0.25` (y `PLACE_45_LOOP_INTERVAL_SECONDS=0.25` en 15m):

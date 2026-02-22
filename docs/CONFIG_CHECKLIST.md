@@ -72,7 +72,7 @@ Puedes calibrar con:
 | `PLACE_45_5M_LOOP_INTERVAL_SECONDS` | `0.25` | |
 | `PLACE_45_5M_SESSION_STOP_LOSS_PCT` | `0` | |
 | `PLACE_45_5M_MAX_MARKETS` | `4` | Mercados simultáneos |
-| `PLACE_45_5M_MAX_BUDGET_PER_MARKET` | `0` | 0 = sin cap (lo marca Kelly) |
+| `PLACE_45_5M_MAX_BUDGET_PER_MARKET` | `0` | 0 = Kelly (respeta backtest/Monte Carlo); 12 = apuesta fija 6+6 USD |
 | `PLACE_45_5M_BAIL_PRICE` | `0.68` | Si no está, usa `PLACE_45_BAIL_PRICE` |
 | `PLACE_45_5M_P_BOTH_FILL_MODEL` | `0.78` | Fill rate modelo 5m |
 | `PLACE_45_5M_MIN_WALLET_RESERVE` | `50` | |

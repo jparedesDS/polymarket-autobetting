@@ -43,6 +43,8 @@ from src.config import (
     PLACE_45_5M_RELAYER_DELAY as RELAYER_DELAY_BETWEEN_REDEEMS,
     PLACE_45_5M_REDEEM_INTERVAL_SECONDS as REDEEM_INTERVAL,
     PLACE_45_5M_LOOP_INTERVAL_SECONDS as LOOP_INTERVAL_SECONDS,
+    PLACE_45_5M_BAIL_CHECK_INTERVAL_SECONDS as BAIL_CHECK_INTERVAL_SECONDS,
+    PLACE_45_5M_ORDER_SIDES_DELAY_SECONDS as ORDER_SIDES_DELAY_SECONDS,
     PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL as REDEEM_STATUS_POLL_INTERVAL,
     PLACE_45_5M_GAMMA_HTTP_TIMEOUT as GAMMA_HTTP_TIMEOUT,
     PLACE_45_5M_AUTO_ONCHAIN_ON_429 as AUTO_ONCHAIN_ON_429,
@@ -189,8 +191,12 @@ def _update_kelly_from_balance(bal: float) -> None:
     if not KELLY_ENABLED or bal <= 0:
         return
     raw_budget = bal * KELLY_FRACTION
-    budget = max(5.0, min(float(TOTAL_BUDGET), raw_budget))
-    budget = round(budget, 2)
+    # Si MAX_BUDGET está fijado (ej. 12 para apuesta 6+6), usarlo como presupuesto fijo por mercado
+    if _MAX_BUDGET_ENV > 0:
+        budget = round(float(_MAX_BUDGET_ENV), 2)
+    else:
+        budget = max(5.0, min(float(TOTAL_BUDGET), raw_budget))
+        budget = round(budget, 2)
     BUDGET_PER_MARKET = budget
     SHARES_UP   = max(1, int((budget * PCT_UP)   / PRICE))
     SHARES_DOWN = max(1, int((budget * PCT_DOWN) / PRICE))
@@ -203,15 +209,19 @@ def _update_kelly_from_balance(bal: float) -> None:
 def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     """Calcula BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN con Kelly empírico (5m).
 
-    Para mercados 5m con MAX_MARKETS_EXPOSURE=3, se recomienda f* menor (0.07 = 7%)
-    para que la exposición total sea 3 × 7% = 21% del bankroll.
+    Mismo tamaño por posición en cada mercado. Con MAX_MARKETS_EXPOSURE=4 y f*=6%,
+    exposición total = 24% del bankroll; con f*=5% → 20%.
     """
     if not KELLY_ENABLED or usdc_balance <= 0:
         return (BUDGET_PER_MARKET, SHARES_UP, SHARES_DOWN)
 
     raw_budget  = usdc_balance * KELLY_FRACTION
-    budget      = max(5.0, min(float(TOTAL_BUDGET), raw_budget))
-    budget      = round(budget, 2)
+    # Si MAX_BUDGET está fijado (ej. 12 para apuesta 6+6 USD), usarlo como presupuesto fijo por mercado
+    if _MAX_BUDGET_ENV > 0:
+        budget = round(float(_MAX_BUDGET_ENV), 2)
+    else:
+        budget = max(5.0, min(float(TOTAL_BUDGET), raw_budget))
+        budget = round(budget, 2)
     shares_up   = max(1, int((budget * PCT_UP)   / PRICE))
     shares_down = max(1, int((budget * PCT_DOWN) / PRICE))
     # Variables adaptadas a Kelly: RESERVE_PCT = 1 - f* × N mercados
@@ -232,7 +242,10 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     log.info("%s── Kelly 5m ──────────────────────────────────────────%s", C.B, C.X)
     log.info(" Bankroll MetaMask : %s USDC.e", format_usd(usdc_balance))
     log.info(" Kelly f*          : %.0f%% por mercado  (env: PLACE_45_5M_KELLY_FRACTION)", KELLY_FRACTION * 100)
-    log.info(" Budget/mercado    : %s  (= %s × %.0f%%)", format_usd(budget), format_usd(usdc_balance), KELLY_FRACTION * 100)
+    if _MAX_BUDGET_ENV > 0:
+        log.info(" Budget/mercado    : %s  (fijo 6+6, env PLACE_45_5M_MAX_BUDGET_PER_MARKET)", format_usd(budget))
+    else:
+        log.info(" Budget/mercado    : %s  (= %s × %.0f%%)", format_usd(budget), format_usd(usdc_balance), KELLY_FRACTION * 100)
     log.info(" Exposición total  : %s  (%.0f%% bankroll, %d mercados máx)",
              format_usd(total_exp), total_pct, MAX_MARKETS_EXPOSURE)
     log.info(" Shares UP/DN      : %d + %d @ %s", shares_up, shares_down, format_usd(PRICE))
@@ -261,17 +274,26 @@ _LIVE_ORDERS_TTL = 3.0
 # force=True para forzar refresco después de colocar órdenes.
 _token_bal_cache: dict[str, tuple[float, float]] = {}  # token_id → (balance, ts_monotonic)
 _TOKEN_BAL_TTL = 6.0
+_TOKEN_BAL_CACHE_MAX = 96  # evict más antiguos si superamos (evita crecimiento indefinido en sesiones largas)
 
 
 async def _get_live_orders(client, force: bool = False) -> list:
-    """get_orders() con TTL cache de 3s. Evita llamadas repetidas en el loop de escaneo."""
+    """get_orders() con TTL cache de 3s. Evita llamadas repetidas en el loop de escaneo.
+    Si get_orders falla (None): no se sobreescribe la caché con [] para no creer que no hay
+    órdenes y provocar dobles entradas o saltos de redeem; se invalida TTL para reintentar pronto.
+    """
     global _live_orders_cache, _live_orders_cache_ts
     now_m = time.monotonic()
     if not force and (now_m - _live_orders_cache_ts) < _LIVE_ORDERS_TTL:
         return _live_orders_cache
     res = await asyncio.to_thread(client.get_orders)
-    _live_orders_cache = list(res) if res is not None else []
-    _live_orders_cache_ts = now_m
+    if res is not None:
+        _live_orders_cache = list(res)
+        _live_orders_cache_ts = now_m
+    else:
+        # API devolvió None: no guardar [] para no actuar como si no hubiera órdenes
+        _live_orders_cache_ts = 0.0
+        log.warning("[CACHE] get_orders devolvió None — manteniendo caché anterior (%d órdenes), próximo ciclo reintenta", len(_live_orders_cache))
     return _live_orders_cache
 
 
@@ -543,55 +565,66 @@ def _write_pid_file():
         f.write(str(os.getpid()))
 
 
+_SESSION_WRITE_INTERVAL = 12.0  # s — no escribir más a menudo (evita I/O cada ciclo)
+_last_session_write_ts: float = 0.0
+_pre_subscribe_log_ts: dict[str, float] = {}  # slug -> monotonic; throttle "Pre-subscribed WS" a 1/min por slug
+
+
 def _write_session_data(clob_bal: float) -> None:
-    """Escribe el estado de sesión actual a data/session_5m.json para que Telegram lo lea (balance, actividad, últimos errores)."""
+    """Escribe el estado de sesión actual a data/session_5m.json para que Telegram lo lea (balance, actividad, últimos errores).
+    Escritura atómica (temp + rename). Limitada a cada _SESSION_WRITE_INTERVAL s para no ralentizar el loop.
+    """
+    global _last_session_write_ts
+    now_m = time.monotonic()
+    if _last_session_write_ts > 0 and (now_m - _last_session_write_ts) < _SESSION_WRITE_INTERVAL:
+        return
+    import json as _json
+    errs = SESSION_STATS.get("errors", [])
+    errs_safe = [
+        {"t": e.get("type", "?"), "e": (e.get("error") or e.get("hint") or "")[:80]}
+        for e in errs[-15:]
+    ]
+    payload = {
+        "session_start_bal": _session_start_bal,
+        "clob_bal": clob_bal,
+        "gain_estimate": SESSION_STATS.get("total_gain_estimate", 0.0),
+        "ts": time.time(),
+        "orders_placed": SESSION_STATS.get("orders_placed", 0),
+        "orders_failed": SESSION_STATS.get("orders_failed", 0),
+        "bail_outs": SESSION_STATS.get("bail_outs", 0),
+        "one_side_retry_failed": SESSION_STATS.get("one_side_retry_failed", 0),
+        "redemptions": SESSION_STATS.get("redemptions", 0),
+        "redeem_failed": SESSION_STATS.get("redeem_failed", 0),
+        "markets_entered": SESSION_STATS.get("markets_entered", 0),
+        "pairs_both_filled": SESSION_STATS.get("pairs_both_filled", 0),
+        "pairs_one_filled": SESSION_STATS.get("pairs_one_filled", 0),
+        "p_both_fill_model": P_BOTH_FILL_MODEL,
+        "errors": errs_safe,
+    }
     try:
-        import json as _json
-        errs = SESSION_STATS.get("errors", [])
-        # Últimos 15 errores para Telegram (tipo + mensaje corto)
-        errs_safe = [
-            {"t": e.get("type", "?"), "e": (e.get("error") or e.get("hint") or "")[:80]}
-            for e in errs[-15:]
-        ]
         SESSION_DATA_FILE.parent.mkdir(exist_ok=True)
-        SESSION_DATA_FILE.write_text(
-            _json.dumps({
-                "session_start_bal": _session_start_bal,
-                "clob_bal": clob_bal,
-                "gain_estimate": SESSION_STATS.get("total_gain_estimate", 0.0),
-                "ts": time.time(),
-                "orders_placed": SESSION_STATS.get("orders_placed", 0),
-                "orders_failed": SESSION_STATS.get("orders_failed", 0),
-                "bail_outs": SESSION_STATS.get("bail_outs", 0),
-                "one_side_retry_failed": SESSION_STATS.get("one_side_retry_failed", 0),
-                "redemptions": SESSION_STATS.get("redemptions", 0),
-                "redeem_failed": SESSION_STATS.get("redeem_failed", 0),
-                "markets_entered": SESSION_STATS.get("markets_entered", 0),
-                "pairs_both_filled": SESSION_STATS.get("pairs_both_filled", 0),
-                "pairs_one_filled": SESSION_STATS.get("pairs_one_filled", 0),
-                "p_both_fill_model": P_BOTH_FILL_MODEL,
-                "errors": errs_safe,
-            }),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+        tmp = SESSION_DATA_FILE.with_suffix(".tmp")
+        tmp.write_text(_json.dumps(payload), encoding="utf-8")
+        tmp.replace(SESSION_DATA_FILE)
+        _last_session_write_ts = now_m
+    except Exception as e:
+        log.warning("[SESSION] Error guardando session_5m.json: %s — Telegram puede mostrar datos desactualizados", str(e)[:100])
 
 
 def _remove_pid_file():
     try:
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("No se pudo eliminar PID file: %s", e)
 
 
 def _stat_error(entry: dict) -> None:
-    """Añade un error a SESSION_STATS con cap de 100 entradas."""
+    """Añade un error a SESSION_STATS con cap de 30 (suficiente para diagnóstico; evita listas enormes)."""
     errs = SESSION_STATS["errors"]
     errs.append(entry)
-    if len(errs) > 100:
-        del errs[:-100]
+    if len(errs) > 30:
+        del errs[:-30]
 
 
 async def place_order(client, token_id: str, side_label: str, shares: float, price: float, fee_bps: int | None = None):
@@ -615,8 +648,9 @@ async def place_order(client, token_id: str, side_label: str, shares: float, pri
     _MAX_ATTEMPTS = 3
     for _attempt in range(_MAX_ATTEMPTS):
         try:
-            signed = client.create_order(order_args)
-            result = client.post_order(signed, OrderType.GTD)
+            # to_thread evita bloquear el event loop (bail, redeem) durante la llamada HTTP al CLOB
+            signed = await asyncio.to_thread(client.create_order, order_args)
+            result = await asyncio.to_thread(client.post_order, signed, OrderType.GTD)
             oid = result.get("orderID", result.get("id", ""))
             if oid:
                 cost = shares * price
@@ -636,8 +670,8 @@ async def place_order(client, token_id: str, side_label: str, shares: float, pri
             _retryable = ("error de red" in err_msg or "timeout" in err_msg.lower()
                           or "connection" in err_msg.lower() or "429" in err_msg)
             if _retryable and _attempt < _MAX_ATTEMPTS - 1:
-                # 429 → backoff mayor para dar tiempo al rate limit
-                _wait = 1.0 + 0.5 * _attempt if "429" in err_msg else 0.15 * (2 ** _attempt)
+                # 429 → backoff mayor (2s, 2.5s) para no saturar y reducir riesgo one-leg si falla 2ª pata
+                _wait = (2.0 + 0.5 * _attempt) if "429" in err_msg else 0.15 * (2 ** _attempt)
                 log.debug(" [RETRY %d/%d] %s — %s (%.2fs)", _attempt + 2, _MAX_ATTEMPTS,
                           side_label.strip(), err_msg[:60], _wait)
                 await asyncio.sleep(_wait)
@@ -1089,9 +1123,8 @@ async def redeem_market(
 async def check_token_balance(client, token_id: str, force: bool = False) -> float:
     """Check CTF token balance via CLOB API (returns shares).
 
-    Incluye TTL cache de 6s para reducir llamadas repetidas en check_bail_out
-    (2× por mercado activo cada 0.25s → hasta 32 calls/s sin caché, ≤2/6s con caché).
-    Usa force=True para invalidar el caché (ej. justo después de colocar órdenes).
+    Incluye TTL cache de 6s y cap de _TOKEN_BAL_CACHE_MAX entradas (evict más antiguos)
+    para no crecer indefinidamente y ralentizar el bot en sesiones largas.
     """
     global _token_bal_cache
     now_m = time.monotonic()
@@ -1099,6 +1132,9 @@ async def check_token_balance(client, token_id: str, force: bool = False) -> flo
         cached = _token_bal_cache.get(token_id)
         if cached is not None and (now_m - cached[1]) < _TOKEN_BAL_TTL:
             return cached[0]
+    if len(_token_bal_cache) >= _TOKEN_BAL_CACHE_MAX:
+        _oldest = min(_token_bal_cache.items(), key=lambda x: x[1][1])
+        _token_bal_cache.pop(_oldest[0], None)
     def _sync():
         from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
         bal = client.get_balance_allowance(
@@ -2001,7 +2037,35 @@ async def run():
             if _active_tokens and ws_feed.is_connected:
                 await ws_feed.subscribe(_active_tokens)
 
+        # Bail al inicio del ciclo (reacción rápida al despertar; no esperar a gamma/place)
+        try:
+            bail_done = await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
+            if bail_done:
+                clob_bal, _ = await get_collateral_balance_allowance(client, force=True)
+                if clob_bal >= 0:
+                    _update_kelly_from_balance(clob_bal)
+                    log.debug("[Kelly] Recalculado tras bail (inicio ciclo): budget=$%.2f", BUDGET_PER_MARKET)
+        except Exception as _bail_err:
+            log.warning("[check_bail_out] error: %s", _bail_err)
+            _stat_error({"type": "check_bail_out", "error": str(_bail_err)[:150]})
+
+        # Segundo chequeo bail N s después (vende más rápido; 0 = desactivado)
+        _has_pending = any(not info.get("bailed") and not info.get("redeemed") for info in past_markets.values())
+        _did_extra_bail_sleep = _has_pending and BAIL_CHECK_INTERVAL_SECONDS > 0
+        if _did_extra_bail_sleep:
+            await asyncio.sleep(BAIL_CHECK_INTERVAL_SECONDS)
+            try:
+                bail_done = await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
+                if bail_done:
+                    clob_bal, _ = await get_collateral_balance_allowance(client, force=True)
+                    if clob_bal >= 0:
+                        _update_kelly_from_balance(clob_bal)
+                        log.debug("[Kelly] Recalculado tras bail (2º check): budget=$%.2f", BUDGET_PER_MARKET)
+            except Exception as _bail_err2:
+                log.warning("[check_bail_out 2º] error: %s", _bail_err2)
+
         timestamps = next_market_timestamps(now)
+        # _did_extra_bail_sleep usado al final para acortar sleep y mantener ciclo ~LOOP_INTERVAL
         # Parada segura: no abrir nuevos mercados; solo redeems/bails en el resto del ciclo
         _ts_to_scan = [] if _graceful_stop else timestamps
 
@@ -2028,7 +2092,11 @@ async def run():
             else:
                 await ws_feed.subscribe([mkt["up_token"], mkt["dn_token"]])
             if secs_until > 120:
-                log.debug(" Pre-subscribed WS for %s (opens in %ds)", slug, secs_until)
+                # Throttle: no loguear cada ciclo (cada 3s) para no inflar logs
+                _now_pre = time.monotonic()
+                if _now_pre - _pre_subscribe_log_ts.get(slug, 0) >= 60.0:
+                    _pre_subscribe_log_ts[slug] = _now_pre
+                    log.debug(" Pre-subscribed WS for %s (opens in %ds)", slug, secs_until)
                 continue  # mercado futuro: solo WS, sin balance/order checks
 
             # Paralelizar balance UP+DN (ahorra ~300-500ms)
@@ -2142,22 +2210,27 @@ async def run():
                                     C.Y, C.X)
                         continue
                 except Exception as _de:
-                    log.debug(" REST depth fallback falló: %s — entrando sin check", _de)
+                    log.warning(" REST depth fallback falló: %s — entrando sin check", _de)
 
             # --- Pre-fetch fee para ambas patas en paralelo (evita fallo/timeout en una sola pata) ---
             fee_up, fee_dn = await asyncio.gather(
                 asyncio.to_thread(get_fee_rate_bps, mkt["up_token"], client),
                 asyncio.to_thread(get_fee_rate_bps, mkt["dn_token"], client),
             )
-            # --- Colocar UP y DOWN en PARALELO (máxima velocidad para tener ambas en libro) ---
-            up_id, dn_id = await asyncio.gather(
-                place_order(client, mkt["up_token"], "UP ", SHARES_UP, ORDER_PRICE, fee_bps=fee_up),
-                place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, ORDER_PRICE, fee_bps=fee_dn),
-            )
+            # --- Colocar UP y DOWN: secuencial con delay si ORDER_SIDES_DELAY > 0 (reduce single-leg / spam API) ---
+            if ORDER_SIDES_DELAY_SECONDS > 0:
+                up_id = await place_order(client, mkt["up_token"], "UP ", SHARES_UP, ORDER_PRICE, fee_bps=fee_up)
+                await asyncio.sleep(ORDER_SIDES_DELAY_SECONDS)
+                dn_id = await place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, ORDER_PRICE, fee_bps=fee_dn)
+            else:
+                up_id, dn_id = await asyncio.gather(
+                    place_order(client, mkt["up_token"], "UP ", SHARES_UP, ORDER_PRICE, fee_bps=fee_up),
+                    place_order(client, mkt["dn_token"], "DOWN", SHARES_DOWN, ORDER_PRICE, fee_bps=fee_dn),
+                )
 
             placed = (1 if up_id else 0) + (1 if dn_id else 0)
-            log.info(" %sDone: %d order(s) placed (paralelo). Max cost this market: $%.2f%s",
-                     C.G, placed, BUDGET_PER_MARKET, C.X)
+            log.info(" %sDone: %d order(s) placed (%s). Max cost this market: $%.2f%s",
+                     C.G, placed, "secuencial" if ORDER_SIDES_DELAY_SECONDS > 0 else "paralelo", BUDGET_PER_MARKET, C.X)
 
             # Si solo se colocó una orden (fallo API): retry de la pata fallida; si sigue fallando, cancelar la única para no dejar one-sided.
             if placed == 1:
@@ -2190,7 +2263,7 @@ async def run():
                     _token_bal_cache.pop(mkt["dn_token"], None)
                     continue
             elif placed == 0:
-                log.debug(" Ambas órdenes fallaron — siguiente ciclo reintenta.")
+                log.warning(" Ambas órdenes fallaron — siguiente ciclo reintenta.")
                 continue
 
             if placed > 0:
@@ -2221,7 +2294,7 @@ async def run():
                     _update_kelly_from_balance(clob_bal)
                     log.debug("[Kelly] Recalculado tras bail: budget=$%.2f reserve=$%.2f", BUDGET_PER_MARKET, MIN_WALLET_RESERVE)
         except Exception as _bail_err:
-            log.debug("[check_bail_out] error: %s", _bail_err)
+            log.warning("[check_bail_out] error: %s", _bail_err)
             _stat_error({"type": "check_bail_out", "error": str(_bail_err)[:150]})
 
         now_f = time.time()
@@ -2303,51 +2376,51 @@ async def run():
             dn_ask = ws_feed.get_best_ask(info.get("dn_token", ""))
             if up_ask is not None or dn_ask is not None:
                 last_ws_prices[ts] = (up_ask, dn_ask)
-            log.debug(" [%d] WS prices: UP ask=%.2f | DN ask=%.2f", ts, up_ask or 0, dn_ask or 0)
 
         loop_count += 1
-        if loop_count % 20 == 0:
-            _cb = clob_bal if clob_bal >= 0 else 0.0  # type: ignore[name-defined]
-            _write_session_data(_cb)
-            parts: list[str] = []
-            for _ts_k, (_up_p, _dn_p) in sorted(last_ws_prices.items()):
-                _raw_title = past_markets.get(_ts_k, {}).get("title", "")
-                _lbl = _short_market_title(_raw_title) if _raw_title else (
-                    lambda _dt: f"{_dt.hour%12 or 12}:{_dt.minute:02d}{'PM' if _dt.hour>=12 else 'AM'}"
-                )(datetime.fromtimestamp(_ts_k))
-                _u = f"{_up_p:.3f}" if _up_p else " -- "
-                _d = f"{_dn_p:.3f}" if _dn_p else " -- "
-                _sum = (_up_p or 0) + (_dn_p or 0)
-                _sig = (f"  {C.G}<<<{C.X}" if _sum > 0 and _sum < 0.92
-                        else f"  {C.Y}<{C.X}" if _sum > 0 and _sum < 0.97
-                        else "")
-                parts.append(
-                    f"{C.B}{_lbl}{C.X}  UP {C.Y}{_u}{C.X}  DN {C.Y}{_d}{C.X}"
-                    f"  S={_sum:.3f}{_sig}"
-                )
-            mkt_str = (
-                f"  {C.B}|{C.X}  ".join(parts)
-                if parts
-                else (f"{C.B}(sin posiciones aún){C.X}" if not past_markets else f"{C.B}(mercados redeem sin precios WS){C.X}")
+        # Línea corta UP/DN + CLOB cada ciclo (~3 s con LOOP_INTERVAL=3)
+        _cb = clob_bal if clob_bal >= 0 else 0.0  # type: ignore[name-defined]
+        _write_session_data(_cb)
+        parts: list[str] = []
+        for _ts_k, (_up_p, _dn_p) in sorted(last_ws_prices.items()):
+            _raw_title = past_markets.get(_ts_k, {}).get("title", "")
+            _lbl = _short_market_title(_raw_title) if _raw_title else (
+                lambda _dt: f"{_dt.hour%12 or 12}:{_dt.minute:02d}{'PM' if _dt.hour>=12 else 'AM'}"
+            )(datetime.fromtimestamp(_ts_k))
+            _u = f"{_up_p:.3f}" if _up_p else " -- "
+            _d = f"{_dn_p:.3f}" if _dn_p else " -- "
+            _sum = (_up_p or 0) + (_dn_p or 0)
+            _sig = (f"  {C.G}<<<{C.X}" if _sum > 0 and _sum < 0.92
+                    else f"  {C.Y}<{C.X}" if _sum > 0 and _sum < 0.97
+                    else "")
+            parts.append(
+                f"{C.B}{_lbl}{C.X}  UP {C.Y}{_u}{C.X}  DN {C.Y}{_d}{C.X}"
+                f"  S={_sum:.3f}{_sig}"
             )
-            # ROI de sesión: comparado con el balance al arrancar (no baseline histórico)
-            if _session_start_bal > 0:
-                _gain_est = SESSION_STATS.get("total_gain_estimate", 0.0)
-                _ses_pct  = (_cb - _session_start_bal) / _session_start_bal * 100
-                _ses_col  = C.G if _ses_pct >= 0 else C.R
-                _gain_col = C.G if _gain_est > 0 else (C.X if _gain_est == 0 else C.R)
-                _sign = "+" if _gain_est >= 0 else "-"
-                _roi_str  = (
-                    f"  {_ses_col}{'▲' if _ses_pct >= 0 else '▼'}"
-                    f"{'+' if _ses_pct >= 0 else ''}{_ses_pct:.1f}%{C.X}"
-                    f"  {_gain_col}({_sign}${abs(_gain_est):.2f}){C.X}"
-                )
-            else:
-                _roi_str = ""
-            log.info("%s#%d [5m]%s  %s  %sCLOB $%.2f%s%s",
-                     C.B, loop_count, C.X, mkt_str, C.Y, _cb, C.X, _roi_str)
+        mkt_str = (
+            f"  {C.B}|{C.X}  ".join(parts)
+            if parts
+            else (f"{C.B}(sin posiciones aún){C.X}" if not past_markets else f"{C.B}(mercados redeem sin precios WS){C.X}")
+        )
+        # ROI de sesión: comparado con el balance al arrancar (no baseline histórico)
+        if _session_start_bal > 0:
+            _gain_est = SESSION_STATS.get("total_gain_estimate", 0.0)
+            _ses_pct  = (_cb - _session_start_bal) / _session_start_bal * 100
+            _ses_col  = C.G if _ses_pct >= 0 else C.R
+            _gain_col = C.G if _gain_est > 0 else (C.X if _gain_est == 0 else C.R)
+            _sign = "+" if _gain_est >= 0 else "-"
+            _roi_str  = (
+                f"  {_ses_col}{'▲' if _ses_pct >= 0 else '▼'}"
+                f"{'+' if _ses_pct >= 0 else ''}{_ses_pct:.1f}%{C.X}"
+                f"  {_gain_col}({_sign}${abs(_gain_est):.2f}){C.X}"
+            )
+        else:
+            _roi_str = ""
+        log.info("%s#%d [5m]%s  %s  %sCLOB $%.2f%s%s",
+                 C.B, loop_count, C.X, mkt_str, C.Y, _cb, C.X, _roi_str)
 
-        if loop_count % 80 == 0 and loop_count > 0:
+        # SESSION SUMMARY cada 20 ciclos (~60 s con LOOP_INTERVAL=3) — menos caja grande
+        if loop_count % 20 == 0 and loop_count > 0:
             # fetch_positions y get_collateral en paralelo (ahorra ~300ms por summary)
             positions, (clob_now, clob_allow_now) = await asyncio.gather(
                 fetch_positions(wallet_address),
@@ -2391,7 +2464,9 @@ async def run():
                             "error", "place_45_5m",
                         )
 
-        await asyncio.sleep(LOOP_INTERVAL_SECONDS)
+        # Mantener duración total del ciclo ~LOOP_INTERVAL (si hicimos sleep extra por bail, acortar aquí)
+        _cycle_sleep = LOOP_INTERVAL_SECONDS - (BAIL_CHECK_INTERVAL_SECONDS if _did_extra_bail_sleep else 0.0)
+        await asyncio.sleep(max(0.25, _cycle_sleep))
 
     await _cleanup_feeds()
 

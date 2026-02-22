@@ -49,19 +49,19 @@ def _env_float_5m(key_5m: str, key_15m: str, default: float) -> float:
         return v
     return _env_float(key_15m, default)
 
-# Presupuesto y mercados
+# Presupuesto y mercados: 0 = Kelly (respeta backtest/Monte Carlo); >0 = apuesta fija por mercado (ej. 12)
 PLACE_45_5M_MAX_BUDGET_PER_MARKET = _env_float("PLACE_45_5M_MAX_BUDGET_PER_MARKET", 0.0)
 PLACE_45_5M_MAX_MARKETS = max(1, _env_int("PLACE_45_5M_MAX_MARKETS", 4))
 
-# Kelly
+# Kelly (0.11 = backtest 5m fill 70% bail 0.68 → P95 DD < 20%; 4 mercados = 44% exposición)
 PLACE_45_5M_KELLY_ENABLED = _env_bool("PLACE_45_5M_KELLY_ENABLED", True)
-PLACE_45_5M_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_5M_KELLY_FRACTION", 0.10)))
+PLACE_45_5M_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_5M_KELLY_FRACTION", 0.11)))
 
 # Bail y fill
 PLACE_45_5M_BAIL_PRICE = max(0.51, min(0.95, _env_float_5m("PLACE_45_5M_BAIL_PRICE", "PLACE_45_BAIL_PRICE", 0.68)))
 PLACE_45_5M_TAKER_FEE_AT_BAIL = max(0.0, min(0.05, _env_float("PLACE_45_5M_TAKER_FEE_AT_BAIL", 0.011)))
 PLACE_45_5M_BAIL_BTC_PCT = _env_float_5m("PLACE_45_5M_BAIL_BTC_PCT", "PLACE_45_BAIL_BTC_PCT", 0.35)
-PLACE_45_5M_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_5M_P_BOTH_FILL_MODEL", 0.78)))
+PLACE_45_5M_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_5M_P_BOTH_FILL_MODEL", 0.70)))
 PLACE_45_5M_SESSION_STOP_LOSS_PCT = _env_float("PLACE_45_5M_SESSION_STOP_LOSS_PCT", 0.0)
 PLACE_45_5M_MIN_BAIL_BID = max(0.0, _env_float_5m("PLACE_45_5M_MIN_BAIL_BID", "PLACE_45_MIN_BAIL_BID", 0.04))
 
@@ -71,8 +71,12 @@ _relay_delay = _env_float("PLACE_45_5M_RELAYER_DELAY_BETWEEN_REDEEMS", -1.0)
 if _relay_delay < 0:
     _relay_delay = _env_float("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", 3.0)
 PLACE_45_5M_RELAYER_DELAY = max(0.0, _relay_delay)
-PLACE_45_5M_REDEEM_INTERVAL_SECONDS = max(0, _env_int("PLACE_45_5M_REDEEM_INTERVAL_SECONDS", 30))
-PLACE_45_5M_LOOP_INTERVAL_SECONDS = max(0.25, _env_float("PLACE_45_5M_LOOP_INTERVAL_SECONDS", 0.25))
+PLACE_45_5M_REDEEM_INTERVAL_SECONDS = max(0, _env_int("PLACE_45_5M_REDEEM_INTERVAL_SECONDS", 60))
+PLACE_45_5M_LOOP_INTERVAL_SECONDS = max(0.25, _env_float("PLACE_45_5M_LOOP_INTERVAL_SECONDS", 3.0))
+# Intervalo extra de chequeo bail (s). >0 = segundo check N s después del primero → vende más rápido. 0 = solo un check por ciclo.
+PLACE_45_5M_BAIL_CHECK_INTERVAL_SECONDS = max(0.0, min(2.5, _env_float("PLACE_45_5M_BAIL_CHECK_INTERVAL_SECONDS", 1.0)))
+# Delay entre colocar UP y DOWN (segundos). >0 = secuencial para reducir single-leg; 0 = paralelo (como antes).
+PLACE_45_5M_ORDER_SIDES_DELAY_SECONDS = max(0.0, _env_float("PLACE_45_5M_ORDER_SIDES_DELAY_SECONDS", 1.5))
 PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL = max(1.0, min(10.0, _env_float("PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL", 2.0)))
 PLACE_45_5M_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("PLACE_45_5M_GAMMA_HTTP_TIMEOUT", 10)))
 
@@ -99,10 +103,10 @@ PLACE_45_MAX_BUDGET_PER_MARKET = _env_float("PLACE_45_MAX_BUDGET_PER_MARKET", 0.
 PLACE_45_MAX_MARKETS = max(1, _env_int("PLACE_45_MAX_MARKETS", 2))
 PLACE_45_KELLY_ENABLED = _env_bool("PLACE_45_KELLY_ENABLED", True)
 PLACE_45_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_KELLY_FRACTION", 0.15)))
-PLACE_45_BAIL_PRICE = max(0.51, min(0.95, _env_float("PLACE_45_BAIL_PRICE", 0.68)))
+PLACE_45_BAIL_PRICE = max(0.51, min(0.95, _env_float("PLACE_45_BAIL_PRICE", 0.70)))
 PLACE_45_TAKER_FEE_AT_BAIL = max(0.0, min(0.05, _env_float("PLACE_45_TAKER_FEE_AT_BAIL", 0.011)))
 PLACE_45_BAIL_BTC_PCT = _env_float("PLACE_45_BAIL_BTC_PCT", 0.30)
-PLACE_45_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_P_BOTH_FILL_MODEL", 0.82)))
+PLACE_45_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_P_BOTH_FILL_MODEL", 0.70)))
 PLACE_45_SESSION_STOP_LOSS_PCT = _env_float("PLACE_45_SESSION_STOP_LOSS_PCT", 0.0)
 PLACE_45_MIN_BAIL_BID = max(0.0, _env_float("PLACE_45_MIN_BAIL_BID", 0.04))
 
