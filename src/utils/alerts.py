@@ -4,29 +4,60 @@ alerts.py — Sistema de alertas asíncronas entre bots y Telegram.
 Los bots escriben en data/bot_alerts.jsonl.
 El telegram_bot.py lee ese fichero periódicamente y envía los mensajes pendientes.
 
-Uso en un bot:
-    from src.utils.alerts import push_alert
-    push_alert("⚠️ Bail-out: UP vendido por $2.50 (3 consecutivos)", level="warn", source="place_45")
-
-Niveles: "info", "warn", "error", "critical", "gain"
+Deduplicación: la misma alerta (mismo nivel+origen+texto normalizado) no se escribe más de
+una vez por DEDUP_COOLDOWN_SECONDS para evitar spam en Telegram.
 """
 
+import hashlib
 import json
-import os
 import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-ALERTS_FILE  = PROJECT_ROOT / "data" / "bot_alerts.jsonl"
-MAX_ALERTS   = 500  # máximo de alertas en el fichero (rota automáticamente)
+ALERTS_FILE   = PROJECT_ROOT / "data" / "bot_alerts.jsonl"
+DEDUP_FILE    = PROJECT_ROOT / "data" / "alert_dedup.json"
+MAX_ALERTS    = 500  # máximo de alertas en el fichero (rota automáticamente)
+DEDUP_COOLDOWN_SECONDS = 300  # no repetir la misma alerta en Telegram antes de 5 min
+DEDUP_MAX_SIGNATURES   = 100  # límite de firmas guardadas para no crecer indefinido
+
+
+def _alert_signature(level: str, source: str, msg: str) -> str:
+    """Firma estable para deduplicar: nivel + origen + primeros 150 chars del mensaje."""
+    normal = (level + "|" + source + "|" + (msg or "")[:150]).encode("utf-8")
+    return hashlib.sha256(normal).hexdigest()[:24]
 
 
 def push_alert(msg: str, level: str = "info", source: str = "bot") -> None:
-    """Escribe una alerta al fichero de colas. Thread-safe (append atómico en OS moderno)."""
+    """Escribe una alerta al fichero de colas. No repite la misma alerta en DEDUP_COOLDOWN_SECONDS."""
     try:
         ALERTS_FILE.parent.mkdir(exist_ok=True)
+        now = time.time()
+        sig = _alert_signature(level, source, msg)
+
+        # Cooldown: no escribir si ya enviamos esta alerta hace poco
+        if DEDUP_FILE.exists():
+            try:
+                data = json.loads(DEDUP_FILE.read_text(encoding="utf-8"))
+                last = data.get("last", {})
+                if sig in last and (now - last[sig]) < DEDUP_COOLDOWN_SECONDS:
+                    return  # omitir para no hacer spam
+                # Limitar tamaño del diccionario
+                if len(last) >= DEDUP_MAX_SIGNATURES:
+                    by_ts = sorted(last.items(), key=lambda x: x[1], reverse=True)
+                    last = dict(by_ts[: DEDUP_MAX_SIGNATURES // 2])
+            except (json.JSONDecodeError, OSError):
+                last = {}
+        else:
+            last = {}
+
+        last[sig] = now
+        DEDUP_FILE.write_text(
+            json.dumps({"last": last}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
         entry = {
-            "ts": time.time(),
+            "ts": now,
             "level": level,
             "source": source,
             "msg": msg,

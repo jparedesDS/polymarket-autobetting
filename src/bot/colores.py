@@ -1,35 +1,29 @@
 """
 Paleta de colores para salida en consola.
-
-Reglas:
-- Verde (G): Compras
-- Rojo (R): Ventas
-- Cyan (C): Redeems
-- Magenta (M): Alertas, precio recibido en ventas
-- Amarillo (Y): Saldo USDC, info destacada
-- Azul (B): Info general, mercados
-- X: Reset
+Dracula Theme: https://www.color-hex.com/color-palette/93326
+- #9580ff purple, #8aff80 green, #ff80bf pink, #ffff80 yellow, #ff9580 orange
 """
 
 try:
     import colorama
     colorama.init()
     _X = "\033[0m"
-    _B = "\033[1;34m"   # Blue - general
-    _G = "\033[1;32m"  # Green - buys
-    _R = "\033[1;31m"  # Red - sells
-    _Y = "\033[1;33m"  # Yellow - balance, highlights
-    _C = "\033[1;36m"  # Cyan - redeems
-    _M = "\033[1;35m"  # Magenta - alerts
+    # ANSI 24-bit (True Color) — Dracula palette
+    _B = "\033[38;2;149;128;255m"   # #9580ff — info general, mercados
+    _G = "\033[38;2;138;255;128m"   # #8aff80 — compras
+    _R = "\033[38;2;255;149;128m"  # #ff9580 — ventas
+    _Y = "\033[38;2;255;255;128m"  # #ffff80 — saldo, destacado
+    _C = "\033[38;2;255;128;191m"  # #ff80bf — redeems
+    _M = "\033[38;2;255;128;191m"  # #ff80bf — alertas
     _COMPRA = _G
-    _VENTA = "\033[1;33m"   # Yellow - sell placed
+    _VENTA = _R   # orange — sell placed
     _REDEEM = _C
 except ImportError:
     _X = _B = _G = _R = _Y = _C = _M = _COMPRA = _VENTA = _REDEEM = ""
 
 
 class Colores:
-    """Console colors: B=blue, G=green, R=red, Y=yellow, C=cyan, M=magenta; COMPRA/VENTA/REDEEM for real actions."""
+    """Consola: paleta Dracula. B=purple, G=green, R=orange, Y=yellow, C/M=pink; COMPRA/VENTA/REDEEM."""
     X = _X
     B, G, R, Y, C, M = _B, _G, _R, _Y, _C, _M
     COMPRA = _COMPRA

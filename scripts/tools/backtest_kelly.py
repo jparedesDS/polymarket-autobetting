@@ -24,6 +24,7 @@ Modos:
 """
 
 import argparse
+import csv
 import io
 import json
 import math
@@ -182,6 +183,30 @@ def _estimate_p_both_fill(volume_usd: float, base_fill: float | None = None) -> 
         return 0.72
     else:
         return 0.55
+
+
+def load_markets_from_csv(csv_path: str) -> list:
+    """
+    Carga mercados desde un CSV generado por download_dataset.py.
+    Devuelve lista de dicts con: slug, ts, up_won, op, volume_usd (mismo formato que fetch_resolved_markets).
+    """
+    path = os.path.abspath(csv_path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"CSV no encontrado: {path}")
+    markets = []
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                ts = int(row.get("ts_start", 0))
+                up_won = row.get("up_won", "False").strip().lower() in ("true", "1", "yes")
+                vol = float(row.get("volume_usd", 0) or 0)
+                slug = row.get("slug", f"btc-updown-15m-{ts}")
+            except (ValueError, KeyError):
+                continue
+            op = [1.0, 0.0] if up_won else [0.0, 1.0]
+            markets.append({"slug": slug, "ts": ts, "up_won": up_won, "op": op, "volume_usd": vol})
+    return markets
 
 
 def fetch_resolved_markets(days: int, quiet: bool = False, interval: str = "15m") -> list:
@@ -466,6 +491,8 @@ def parse_args():
                         "Default: 0.68 (igual que place_45.py)")
     p.add_argument("--seed",       type=int,   default=42,    help="Semilla RNG")
     p.add_argument("--quiet",      action="store_true",        help="Sin barra de progreso")
+    p.add_argument("--csv",        type=str,   default=None,
+                   help="Ruta a CSV de download_dataset (ej. data/dataset_5m_90days.csv). Ignora --days.")
     return p.parse_args()
 
 

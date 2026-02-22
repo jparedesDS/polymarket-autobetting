@@ -49,6 +49,7 @@ os.chdir(PROJECT_ROOT)
 import httpx
 from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
 from src.polygon_rpc import get_polygon_w3
+from src.utils.format_currency import format_usd, format_usd_width
 
 # Límite hard de la API de Telegram (caracteres por mensaje)
 _TG_MAX_LEN = 4096
@@ -81,6 +82,40 @@ E = {
     "profit_dn": "🔴",
     "gas": "⛽",
 }
+
+# Un solo dashboard por chat: se actualiza el mismo mensaje en lugar de enviar uno nuevo
+_dashboard_message_ids: dict[int, int] = {}  # chat_id -> message_id
+
+
+async def _send_or_update_dashboard(bot, chat_id: int, text: str, reply_markup) -> None:
+    """Envía el dashboard o edita el mensaje existente para que no se multipliquen."""
+    safe_text = _tg_safe(text)
+    msg_id = _dashboard_message_ids.get(chat_id)
+    if msg_id is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=safe_text,
+                reply_markup=reply_markup,
+                parse_mode="Markdown",
+            )
+            return
+        except Exception as e:
+            err = str(e).lower()
+            if "message to edit not found" in err or "message can't be edited" in err or "message is not modified" in err:
+                pass
+            else:
+                log.debug("Dashboard edit failed (%s), sending new message: %s", type(e).__name__, err[:80])
+            _dashboard_message_ids.pop(chat_id, None)
+    msg = await bot.send_message(
+        chat_id=chat_id,
+        text=safe_text,
+        reply_markup=reply_markup,
+        parse_mode="Markdown",
+    )
+    _dashboard_message_ids[chat_id] = msg.message_id
+
 
 # --- Config ---
 DATA_API = "https://data-api.polymarket.com"
@@ -518,13 +553,10 @@ async def build_dashboard_text_async() -> str:
     wallet_short = (f"`{wallet[:8]}…{wallet[-6:]}`"
                     if wallet and len(wallet) > 18 else f"`{wallet}`" if wallet else "—")
 
-    usdc_str  = f"${usdc:,.2f}"              if usdc >= 0 else "—"
-    clob_str  = f"${clob_bal:,.2f}"          if clob_bal >= 0 else "—"
-    pos_val_s = f"${total_value:,.2f}"
-    # Total = solo posiciones + CLOB (USDC.e en bot). Sin POL ni wallet USDC.e.
+    # Formato unificado y alineado (columnas legibles)
+    _amt_w = 12
     _clob = clob_bal if clob_bal >= 0 else 0
     _full_total = total_value + _clob
-    total_s    = f"${_full_total:,.2f}"
 
     DIV = "━━━━━━━━━━━━━━━━━━━━━━━"
     sep = "─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─"
@@ -537,19 +569,20 @@ async def build_dashboard_text_async() -> str:
         "",
     ]
 
-    # ── BALANCE ───────────────────────────────────────────────────────────────
-    # Solo posiciones y CLOB (USDC.e). Total = posiciones + CLOB. Sin POL en este bloque.
-    clob_line = f"  CLOB (USDC.e) {_escape_md(clob_str)}" if clob_bal >= 0 else ""
+    # ── BALANCE (cantidades alineadas a la derecha) ────────────────────────────
+    pos_r    = format_usd_width(total_value, width=_amt_w)
+    total_r  = format_usd_width(_full_total, width=_amt_w)
+    clob_r   = format_usd_width(clob_bal, width=_amt_w) if clob_bal >= 0 else "—"
     _balance_lines = [
         DIV,
-        f"{E['money']} **Balance**",
-        f"  Posiciones    {_escape_md(pos_val_s)}  _({len(positions)} pos)_",
+        f"{E['money']} **Balance** _(USDC.e)_",
+        f"  Posiciones   {_escape_md(pos_r)}  _({len(positions)} pos)_",
     ]
-    if clob_line:
-        _balance_lines.append(clob_line)
+    if clob_bal >= 0:
+        _balance_lines.append(f"  CLOB         {_escape_md(clob_r)}")
     _balance_lines += [
         f"  {sep}",
-        f"  **Total**     {_escape_md(total_s)}  _(pos + CLOB)_",
+        f"  **Total**    {_escape_md(total_r)}  _(pos + CLOB)_",
         "",
     ]
     lines += _balance_lines
@@ -581,12 +614,12 @@ async def build_dashboard_text_async() -> str:
         _ses_pnl = _cur - _start
         _ses_pct = 100.0 * _ses_pnl / _start
         _arr = "▲" if _ses_pct >= 0 else "▼"
-        _sgn = "+" if _ses_pnl >= 0 else ""
-        _gain_s = f"  (+${_gain:.2f} redeems)" if _gain > 0 else ""
+        _sgn = "+" if _ses_pct >= 0 else ""
+        _gain_s = f"  ({format_usd(_gain, signed=True)} redeems)" if _gain > 0 else ""
         roi_lines.append(
             f"  {_arr} Esta sesión   "
-            f"*{_sgn}${_ses_pnl:.2f}* ({_sgn}{_ses_pct:.1f}%){_gain_s}"
-            f"\n    inicio ${_start:.2f} · CLOB ${_cur:.2f}"
+            f"*{_escape_md(format_usd(_ses_pnl, signed=True))}* ({_sgn}{_ses_pct:.1f}%){_gain_s}"
+            f"\n    inicio {_escape_md(format_usd(_start))} · CLOB {_escape_md(format_usd(_cur))}"
         )
 
     if roi_24h_pct is not None:
@@ -596,7 +629,7 @@ async def build_dashboard_text_async() -> str:
     if roi_general_pct is not None and roi_general_pnl is not None:
         arr   = "▲" if roi_general_pct >= 0 else "▼"
         sign  = "+" if roi_general_pct >= 0 else ""
-        pnl_s = f"{sign}${roi_general_pnl:.2f}"
+        pnl_s = format_usd(roi_general_pnl, signed=True)
         roi_lines.append(
             f"  {arr} Desde {_escape_md(ROI_GENERAL_DATE_LABEL)}   "
             f"*{_escape_md(pnl_s)}* ({sign}{roi_general_pct:.1f}%)"
@@ -617,7 +650,7 @@ async def build_dashboard_text_async() -> str:
             DIV,
             f"{E['list']} **Actividad**",
             f"  Órdenes   {o_ok} ok  {o_err} err   Bail-outs: {bails}   One-side retry fail: {one_side}",
-            f"  Redeems   {r_ok} ok  {r_err} err   Est. ganancia: ${_gain:,.2f}",
+            f"  Redeems   {r_ok} ok  {r_err} err   Est. ganancia: {_escape_md(format_usd(_gain, signed=True))}",
         ]
         n_both = _sess.get("pairs_both_filled", 0) or 0
         n_one = _sess.get("pairs_one_filled", 0) or 0
@@ -1066,12 +1099,16 @@ async def start(update, context):
     except Exception as e:
         log.exception("dashboard on start")
         text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
-    await update.message.reply_text(_tg_safe(text), reply_markup=main_keyboard(), parse_mode="Markdown")
-    # Mostrar chat_id para configurar alertas (evita getUpdates y conflicto 409)
-    cid = update.effective_chat.id if update.effective_chat else None
-    if cid is not None:
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    had_dashboard = chat_id in _dashboard_message_ids if chat_id is not None else False
+    if chat_id is not None:
+        await _send_or_update_dashboard(context.bot, chat_id, text, main_keyboard())
+    else:
+        await update.message.reply_text(_tg_safe(text), reply_markup=main_keyboard(), parse_mode="Markdown")
+    # Mostrar chat_id solo la primera vez (cuando no había mensaje de dashboard guardado)
+    if chat_id is not None and not had_dashboard:
         await update.message.reply_text(
-            f"📌 Tu chat_id (para alertas en .env):\nTELEGRAM_ALLOWED_CHAT_IDS={cid}",
+            f"📌 Tu chat_id (para alertas en .env):\nTELEGRAM_ALLOWED_CHAT_IDS={chat_id}",
             parse_mode=None,
         )
 
@@ -1085,7 +1122,11 @@ async def cmd_summary(update, context):
     except Exception as e:
         log.exception("dashboard /summary")
         text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
-    await update.message.reply_text(_tg_safe(text), reply_markup=main_keyboard(), parse_mode="Markdown")
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if chat_id is not None:
+        await _send_or_update_dashboard(context.bot, chat_id, text, main_keyboard())
+    else:
+        await update.message.reply_text(_tg_safe(text), reply_markup=main_keyboard(), parse_mode="Markdown")
 
 
 async def cmd_pos(update, context):
@@ -1175,6 +1216,7 @@ async def button(update, context):
             log.exception("dashboard")
             text = f"{E['warn']} Error: {_escape_md(str(e))}"
         await query.edit_message_text(text=text, reply_markup=main_keyboard(), parse_mode="Markdown")
+        _dashboard_message_ids[query.message.chat.id] = query.message.message_id
         return
 
     if data == "pos":
@@ -1272,6 +1314,7 @@ async def button(update, context):
             log.exception("dashboard on back")
             text = f"{E['chart']} **Poly-autobetting**\n\n{E['warn']} Error: {_escape_md(str(e))}"
         await query.edit_message_text(text=text, reply_markup=main_keyboard(), parse_mode="Markdown")
+        _dashboard_message_ids[query.message.chat.id] = query.message.message_id
         return
 
     if data in ("bot_15m", "bot_place45"):
@@ -1737,7 +1780,7 @@ def main():
                 return _tg_safe(f"{emoji} {msg}")
 
             async def _send_summary_follow_up(context: ContextTypes.DEFAULT_TYPE) -> None:
-                """Envía el dashboard a los chats de alertas para que quede como último mensaje (tras alertas)."""
+                """Actualiza o envía el dashboard en los chats de alertas (un solo mensaje por chat)."""
                 _summary_follow_up_job[0] = None
                 try:
                     text = await build_dashboard_text_async()
@@ -1746,9 +1789,8 @@ def main():
                     text = f"{E['chart']} **Dashboard**\n\n{E['warn']} Error: {_escape_md(str(e))}"
                 for cid in _alert_chat_ids:
                     try:
-                        await context.bot.send_message(
-                            chat_id=cid, text=_tg_safe(text),
-                            reply_markup=main_keyboard(), parse_mode="Markdown",
+                        await _send_or_update_dashboard(
+                            context.bot, cid, text, main_keyboard(),
                         )
                     except Exception:
                         pass
@@ -1756,26 +1798,32 @@ def main():
             async def _send_pending_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
                 from src.utils.alerts import read_pending_alerts
                 pending = read_pending_alerts(mark_sent=True)
-                # Limitar a 15 alertas por ciclo para no exceder rate-limit de Telegram
-                if len(pending) > 15:
-                    log.warning("Alert poller: %d alertas pendientes, enviando las primeras 15", len(pending))
-                    pending = pending[:15]
+                if not pending:
+                    return
+                # Agrupar por texto formateado: enviar una sola vez por mensaje único, con "(x N)" si hay repeticiones
+                grouped: dict[str, list[dict]] = {}
                 for entry in pending:
                     text = _format_alert(entry)
+                    if text not in grouped:
+                        grouped[text] = []
+                    grouped[text].append(entry)
+                # Limitar a 15 mensajes únicos por ciclo (rate-limit Telegram)
+                items = list(grouped.items())[:15]
+                for text, entries in items:
+                    if len(entries) > 1:
+                        text = f"{text}\n\n_(mismo mensaje × %d)_" % len(entries)
                     for cid in _alert_chat_ids:
                         try:
                             await context.bot.send_message(chat_id=cid, text=text)
                         except Exception:
                             pass
-                    # delay entre mensajes para no saturar rate-limit de Telegram
                     await asyncio.sleep(0.35)
-                # Tras enviar alertas, programar envío del dashboard en N segundos para que quede como último mensaje
+                # Tras enviar alertas, programar un solo envío del dashboard en N segundos (evitar spam: no reprogramar si ya hay uno pendiente)
                 if pending and getattr(context.application, "job_queue", None) is not None:
-                    if _summary_follow_up_job[0] is not None:
-                        _summary_follow_up_job[0].schedule_removal()
-                    _summary_follow_up_job[0] = context.application.job_queue.run_once(
-                        _send_summary_follow_up, _summary_after_alert_sec, name="summary_after_alert"
-                    )
+                    if _summary_follow_up_job[0] is None:
+                        _summary_follow_up_job[0] = context.application.job_queue.run_once(
+                            _send_summary_follow_up, _summary_after_alert_sec, name="summary_after_alert"
+                        )
 
             if getattr(app, "job_queue", None) is not None:
                 app.job_queue.run_repeating(_send_pending_alerts, interval=15, first=10,

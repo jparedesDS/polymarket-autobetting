@@ -1,20 +1,19 @@
 """
-Bot copy-trading: captar BUY y SELL del trader lo mas rapido posible.
-- BUY/SELL: poll Data API cada FETCH_INTERVAL (default 0.5s; si el trader vende poco, no hace falta mas rapido y se reduce carga API).
-- Cierre/redeem: cuando el trader espera al cierre (~0.99), nosotros redimimos con relayer
-  gasless (misma logica que place_45). place_45 solo redime BTC 15m/5m; copy_trader redime
-  nuestras posiciones copiadas; no se obstruyen.
-- Latencia: dependemos de cuando la API indexa el trade; luego 1 ciclo de poll + nuestra orden.
-  Para predicciones no HFT suele ser suficiente.
+Bot copy-trading: captar BUY y SELL del trader lo más rápido posible (lógica/velocidad tipo bot 5m).
+- BUY/SELL: poll Data API cada FETCH_INTERVAL (default 0.3s; mínimo 0.2). Activity en paralelo por trader.
+- Órdenes y balance en to_thread para no bloquear el loop. SELL usa posiciones del ciclo (sin fetch extra).
+- Redeem: solo relayer (gasless). On-chain desactivado por defecto para no gastar gas (reservado para bot 5m).
+- place_45/5m redimen BTC 15m/5m; copy_trader redime posiciones copiadas; no se obstruyen.
 
 Uso: python scripts/copy_trader.py
 
 Requisitos .env:
   POLYMARKET_PRIVATE_KEY   — Clave de la wallet que opera
-  COPY_TRADER_USER_ADDRESSES — Direcciones a copiar (coma); 1 trader = mas rapido)
-  COPY_TRADER_PROXY_WALLET  — Nuestra wallet (posiciones/balance)
-  POLYMARKET_BUILDER_*      — Opcional, para redeem gasless
-  COPY_TRADER_FETCH_INTERVAL — Segundos entre polls (default 0.5; subir a 1.0 si quieres menos carga API)
+  COPY_TRADER_USER_ADDRESSES — Direcciones a copiar (coma)
+  COPY_TRADER_PROXY_WALLET  — Nuestra wallet (vacío = EOA de la clave)
+  POLYMARKET_BUILDER_*      — Para redeem gasless
+  COPY_TRADER_FETCH_INTERVAL — Poll (default 0.3; mínimo 0.2)
+  COPY_TRADER_REDEEM_ONCHAIN_ENABLED — false (default); true solo si quieres fallback on-chain (gasta POL)
 """
 import asyncio
 import atexit
@@ -39,6 +38,7 @@ sys.path.insert(0, PROJECT_ROOT)
 from src.bot.colores import C
 from src.bot.fee_rate import get_fee_rate_bps, get_fee_rejection_hint
 from src.polygon_rpc import get_polygon_w3
+from src.utils.format_currency import format_usd
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
@@ -51,7 +51,7 @@ log.setLevel(logging.DEBUG)
 log.handlers.clear()
 ch = logging.StreamHandler()
 ch.setLevel(logging.INFO)
-ch.setFormatter(logging.Formatter(f"{C.B}%(asctime)s{C.X} %(message)s", datefmt="%H:%M:%S"))
+ch.setFormatter(logging.Formatter(f"{C.B}%(asctime)s [copy]{C.X} %(message)s", datefmt="%H:%M:%S"))
 log.addHandler(ch)
 fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
 fh.setLevel(logging.DEBUG)
@@ -174,24 +174,28 @@ COPY_MAX_USD_PER_MARKET = max(1.0, min(100.0, float(os.getenv("COPY_TRADER_MAX_U
 MAX_ORDER_SIZE_USD = max(0.5, min(100.0, float(os.getenv("COPY_TRADER_MAX_ORDER_SIZE_USD", "5"))))
 MIN_ORDER_SIZE_USD = max(1.0, min(10.0, float(os.getenv("COPY_TRADER_MIN_ORDER_SIZE_USD", "1.0"))))  # Polymarket ~1$ mínimo
 MAX_POSITION_SIZE_USD = max(1.0, min(500.0, float(os.getenv("COPY_TRADER_MAX_POSITION_SIZE_USD", "10"))))
-FETCH_INTERVAL = max(0.3, min(2.0, float(os.getenv("COPY_TRADER_FETCH_INTERVAL", "0.5"))))
+FETCH_INTERVAL = max(0.2, min(2.0, float(os.getenv("COPY_TRADER_FETCH_INTERVAL", "0.3") or 0.3)))
 REDEEM_INTERVAL = max(30, int(float(os.getenv("COPY_TRADER_REDEEM_INTERVAL_SECONDS", "900") or 900)))
 # Máx. redeems por pasada (1 redeem = 1 tx). Con 100 tx/día: usar 5 y REDEEM_INTERVAL 600–900 s
 MAX_REDEEMS_PER_RUN = max(0, int(os.getenv("COPY_TRADER_MAX_REDEEMS_PER_RUN", "5") or 0))  # 0 = sin límite
 # Delay entre cada redeem en la misma pasada (evitar 429: relayer 25/min). 0 = desactivado. Recomendado 3.
 RELAYER_DELAY_BETWEEN_REDEEMS = max(0.0, float(os.getenv("RELAYER_DELAY_BETWEEN_REDEEMS_SECONDS", "0") or 0))
 ACTIVITY_LIMIT = max(50, min(500, int(os.getenv("COPY_TRADER_ACTIVITY_LIMIT", "200"))))
-PREVIEW_MODE = os.getenv("COPY_TRADER_PREVIEW_MODE", "false").strip().lower() in ("true", "1", "yes")
 # Maximo de compras por mercado (asset); 0 = sin limite
 MAX_BUYS_PER_MARKET = max(0, int(os.getenv("COPY_TRADER_MAX_BUYS_PER_MARKET", "2")))
+# Máximo de mercados distintos con posición (0 = sin límite). Ej.: 5 mercados × $2 = $10 max.
+MAX_MARKETS = max(0, int(os.getenv("COPY_TRADER_MAX_MARKETS", "0") or 0))
 # Skip BTC 15m markets (place_45 handles those)
 SKIP_BTC_15M = os.getenv("COPY_TRADER_SKIP_BTC_15M", "true").strip().lower() in ("true", "1", "yes")
+# Skip BTC 5m markets cuando corres también el bot 5m (evitar doble exposición misma wallet)
+SKIP_BTC_5M = os.getenv("COPY_TRADER_SKIP_BTC_5M", "true").strip().lower() in ("true", "1", "yes")
 # Segundos entre cada consulta al relayer por estado del redeem (más bajo = confirmación más rápida).
 REDEEM_STATUS_POLL_INTERVAL = max(1.0, min(10.0, float(os.getenv("COPY_TRADER_REDEEM_STATUS_POLL_INTERVAL", "2") or 2)))
 # Timeout HTTP para Data API (positions, activity). Más bajo = fallo más rápido.
 DATA_API_HTTP_TIMEOUT = max(5, min(30, int(os.getenv("COPY_TRADER_DATA_API_HTTP_TIMEOUT", "10") or 10)))
-# Si el relayer devuelve 429, on-chain y no relayer hasta pasado este cooldown (1 h por defecto).
-AUTO_ONCHAIN_ON_429 = os.getenv("COPY_TRADER_AUTO_ONCHAIN_ON_429", "true").strip().lower() in ("true", "1", "yes")
+# Redeem: solo relayer (gasless). On-chain desactivado para copy_trader para no gastar gas (reservado para bot 5m).
+REDEEM_ONCHAIN_ENABLED = os.getenv("COPY_TRADER_REDEEM_ONCHAIN_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+AUTO_ONCHAIN_ON_429 = os.getenv("COPY_TRADER_AUTO_ONCHAIN_ON_429", "true").strip().lower() in ("true", "1", "yes") if REDEEM_ONCHAIN_ENABLED else False
 REDEEM_ONCHAIN_COOLDOWN_SECONDS = max(0, int(os.getenv("COPY_TRADER_REDEEM_ONCHAIN_COOLDOWN_SECONDS", "3600") or 3600))
 _use_onchain_next_redeem_pass = False
 _onchain_until_ts = 0.0
@@ -297,7 +301,7 @@ _last_summary_error_count = 0  # para no repetir errores ya mostrados
 
 import re as _re_mod
 _ANSI_RE = _re_mod.compile(r'\x1b\[[0-9;]*m')
-_BOX_W = 55  # visible chars between │ and │
+_BOX_W = 72  # igual que bot 5m (visible chars between │ and │)
 
 
 def _box_line(text: str) -> str:
@@ -311,6 +315,15 @@ def _bl(text: str) -> None:
     log.info("%s│%s│%s", C.B, _box_line(text), C.B + C.X)
 
 
+def _sect(label: str = "") -> None:
+    """Separador de sección dentro de la caja (estilo 5m)."""
+    if label:
+        fill = "─── " + label + " " + "─" * max(0, _BOX_W - len(label) - 5)
+    else:
+        fill = "─" * _BOX_W
+    log.info("%s├%s┤%s", C.B, fill, C.X)
+
+
 def _short_market_title(title: str) -> str:
     """Extract market time slot if present; fallback to trimmed title."""
     m = _re_mod.search(r"\d{1,2}:\d{2}[AP]M[-–]\d{1,2}:\d{2}[AP]M", title)
@@ -318,9 +331,14 @@ def _short_market_title(title: str) -> str:
 
 
 def _merge_positions(positions: list) -> list[dict]:
-    """Group UP+DN positions per market into one row."""
+    """Agrupa posiciones por mercado. Solo mercados de copy_trader (excluye BTC 15m/5m de otros bots)."""
     by_cid: dict[str, dict] = {}
     for p in positions:
+        mslug = (p.get("marketSlug") or p.get("slug") or "").lower()
+        if SKIP_BTC_15M and "btc-updown-15m" in mslug:
+            continue
+        if SKIP_BTC_5M and "btc-updown-5m" in mslug:
+            continue
         cid = p.get("conditionId") or p.get("condition_id") or p.get("asset", "")
         if cid not in by_cid:
             by_cid[cid] = {
@@ -334,42 +352,57 @@ def _merge_positions(positions: list) -> list[dict]:
 
 
 def _log_session_summary(proxy: str = "", positions: list | None = None, loop_count: int = 0, next_redeem_s: float = 0):
-    """Summary visual style igual que place_45 (box + tabla + ROI)."""
+    """Summary y estilo de consola igual que bot 5m: caja con secciones Balance, Rendimiento, Actividad, Posiciones, Errores."""
     global _last_summary_error_count, SESSION_START_TOTAL
+    from datetime import datetime, timezone, timedelta
+
     positions = positions or []
     merged = _merge_positions(positions)
     n_mkts = len(merged)
     usdc = get_usdc_balance(proxy) if proxy else -1
     pos_val = sum(m["value"] for m in merged)
     total = (usdc + pos_val) if usdc >= 0 else pos_val
-    _session_roi = None
-    if total >= 0:
-        if SESSION_START_TOTAL is None:
-            SESSION_START_TOTAL = total
-        if SESSION_START_TOTAL and SESSION_START_TOTAL > 0:
-            pnl = total - SESSION_START_TOTAL
-            roi_pct = (pnl / SESSION_START_TOTAL) * 100.0
-            _session_roi = {
-                "start_balance": SESSION_START_TOTAL,
-                "pnl": round(pnl, 2),
-                "roi_pct": round(roi_pct, 2),
-            }
+    if total >= 0 and SESSION_START_TOTAL is None:
+        SESSION_START_TOTAL = total
     try:
         from src.bot.balance_log import update_bot_balance
         update_bot_balance("copy_trader", usdc if usdc >= 0 else None, total, len(positions))
     except Exception:
         pass
 
-    top_fill = "─── SESSION SUMMARY " + "─" * (_BOX_W - 20)
+    now_dt = datetime.now(timezone(timedelta(hours=1)))
+    ts_str = now_dt.strftime("%d %b %Y · %H:%M")
+    top_fill = f"─── SESSION SUMMARY [copy] · {ts_str} " + "─" * max(0, _BOX_W - 32 - len(ts_str))
+
     log.info("")
     log.info("%s┌%s┐%s", C.B, top_fill, C.X)
 
-    # Linea 1: balances
-    usdc_str = f"${usdc:.2f}" if usdc >= 0 else "—"
-    pos_str = f"${pos_val:.2f}"
-    _bl(f" {C.Y}USDC.e {usdc_str:<9}{C.X}Pos: {n_mkts} ({C.Y}{pos_str}{C.X})  Total: {C.Y}${total:.2f}{C.X}")
+    # ── Balance ─────────────────────────────────────────────────────────────
+    _sect("Balance")
+    usdc_str = format_usd(usdc) if usdc >= 0 else "—"
+    total_str = format_usd(total) if usdc >= 0 else "~" + format_usd(total)
+    _bl(f"   {'USDC.e':<16} {C.Y}{usdc_str}{C.X}")
+    _bl(f"   {'Posiciones':<16} {C.Y}{format_usd(pos_val)}{C.X}  ({n_mkts} mercados)")
+    _bl(f"   {'─' * (_BOX_W - 4)}")
+    _bl(f"   {'Total':<16} {C.Y}{total_str}{C.X}")
 
-    # Linea 2: stats de copy_trader
+    # ── Rendimiento ─────────────────────────────────────────────────────────
+    _sect("Rendimiento")
+    if SESSION_START_TOTAL and SESSION_START_TOTAL > 0 and total >= 0:
+        _ses_pnl = total - SESSION_START_TOTAL
+        _ses_pct = 100.0 * _ses_pnl / SESSION_START_TOTAL
+        _sc = C.G if _ses_pnl >= 0 else C.R
+        _ss = "+" if _ses_pnl >= 0 else ""
+        _arr = "▲" if _ses_pnl >= 0 else "▼"
+        _bl(f"   {_arr} {'Esta sesión':<14} {_sc}{format_usd(_ses_pnl, signed=True)}  ({_ss}{_ses_pct:.1f}%){C.X}"
+            f"  inicio: {format_usd(SESSION_START_TOTAL)}")
+    gain_est = SESSION_STATS.get("total_gain_estimate", 0.0)
+    if gain_est != 0:
+        gc = C.G if gain_est >= 0 else C.R
+        _bl(f"   {'Est. redeems':<16} {gc}{format_usd(gain_est, signed=True)}{C.X}")
+
+    # ── Actividad ───────────────────────────────────────────────────────────
+    _sect("Actividad")
     o_ok = SESSION_STATS["orders_placed"]
     o_err = SESSION_STATS["orders_failed"]
     sells = SESSION_STATS["sells"]
@@ -377,38 +410,39 @@ def _log_session_summary(proxy: str = "", positions: list | None = None, loop_co
     r_err = SESSION_STATS["redeem_failed"]
     o_col = C.G if o_err == 0 else C.Y
     r_col = C.C if r_err == 0 else C.Y
-    _bl(f" Buy: {o_col}{o_ok} ok {o_err} err{C.X}  Sell: {sells}  Redeem: {r_col}{r_ok} ok {r_err} err{C.X}")
+    gain_est = SESSION_STATS.get("total_gain_estimate", 0.0)
+    gain_s = format_usd(gain_est, signed=True)
+    gain_col = C.G if gain_est > 0 else (C.X if gain_est == 0 else C.R)
+    gain_lbl = "Ganancia: " if gain_est >= 0 else "Pérdida:  "
+    _bl(f"   Órdenes   {o_col}{o_ok:>3} ok  {o_err} err{C.X}   Sells: {sells}")
+    _bl(f"   Redeems   {r_col}{r_ok:>3} ok  {r_err} err{C.X}   {gain_lbl}{gain_col}{gain_s}{C.X}")
 
-    # Linea 3: ciclo + redeem
-    _bl(f" Ciclo #{loop_count}  |  Next redeem: {next_redeem_s:.0f}s")
+    # ── Posiciones abiertas ─────────────────────────────────────────────────
+    if merged:
+        _sect("Posiciones abiertas")
+        _bl(f"   {C.B}{'Mercado':<22}  {'Shares':>6}  {'Valor':>10}{C.X}")
+        _bl(f"   {'─' * 22}  {'─' * 6}  {'─' * 10}")
+        for m in merged[:8]:
+            slot = _short_market_title(m["title"])
+            _bl(f"   {C.Y}{slot:<22}{C.X}  {m['shares']:>6.0f}  {format_usd(m['value']):>10}")
 
-    # Errores nuevos desde ultimo summary
+    # ── Errores nuevos ──────────────────────────────────────────────────────
     all_errors = SESSION_STATS.get("errors", [])
     new_errors = all_errors[_last_summary_error_count:]
     _last_summary_error_count = len(all_errors)
     if new_errors:
-        for err in new_errors[-3:]:
-            msg = (err.get("error") or err.get("hint") or err.get("side") or "?")[:60]
-            _bl(f"  {C.Y}! {msg}{C.X}")
+        _err_counts: dict[str, int] = {}
+        for _e in new_errors:
+            _key = ((_e.get("error") or _e.get("hint") or _e.get("side") or "?")[:55]).strip()
+            _err_counts[_key] = _err_counts.get(_key, 0) + 1
+        _sect("Errores")
+        for _msg, _cnt in list(_err_counts.items())[:3]:
+            _cnt_s = f" {C.Y}(x{_cnt}){C.X}" if _cnt > 1 else ""
+            _bl(f"  {C.R}⚠{C.X} {_msg}{_cnt_s}")
 
-    # Posiciones agrupadas por mercado
-    if merged:
-        _bl(f" {C.B}{'Mercado':<22}  {'Shares':>6}  {'Valor':>8}{C.X}")
-        log.info("%s│%s│%s", C.B, _box_line(f" {'─'*22}  {'─'*6}  {'─'*8}"), C.B + C.X)
-        for m in merged[:6]:
-            slot = _short_market_title(m["title"])
-            _bl(f"   {C.Y}{slot:<22}{C.X}  {m['shares']:>6.0f}  ${m['value']:>7.2f}")
-
-    # ROI de sesion (desde el arranque actual del bot)
-    if _session_roi:
-        pnl_col = C.G if _session_roi["pnl"] >= 0 else C.R
-        sign = "+" if _session_roi["pnl"] >= 0 else ""
-        _bl(
-            f" Session ROI  base ${_session_roi['start_balance']:.2f}"
-            f"  PnL {pnl_col}{sign}${_session_roi['pnl']:.2f}{C.X}"
-            f"  ({pnl_col}{sign}{_session_roi['roi_pct']:.2f}%{C.X})"
-        )
-
+    # ── Pie ─────────────────────────────────────────────────────────────────
+    _sect()
+    _bl(f"   Ciclo #{loop_count}   ·   Next redeem: {next_redeem_s:.0f}s   ·   {ts_str}")
     log.info("%s└%s┘%s", C.B, "─" * _BOX_W, C.X)
 
 
@@ -642,7 +676,7 @@ _redeem_markets: dict[str, dict] = {}
 
 
 async def try_redeem_all(client, relayer, wallet: str):
-    """Redeem: relayer por defecto; si 429, on-chain y no relayer hasta pasado cooldown (1 h)."""
+    """Redeem solo vía relayer (gasless). On-chain desactivado por defecto para copy_trader (evitar gas)."""
     global _use_onchain_next_redeem_pass, _onchain_until_ts
 
     if not wallet:
@@ -652,10 +686,12 @@ async def try_redeem_all(client, relayer, wallet: str):
 
     # Actualizar diccionario de mercados desde posiciones (solo los que tenemos)
     for pos in positions:
-        if SKIP_BTC_15M:
+        if SKIP_BTC_15M or SKIP_BTC_5M:
             slug = (pos.get("slug") or pos.get("marketSlug") or "").lower()
             title = (pos.get("title") or "").lower()
-            if "btc-updown-15m" in slug or ("bitcoin up or down" in title and "btc-updown-5m" not in slug):
+            if SKIP_BTC_15M and ("btc-updown-15m" in slug or ("bitcoin up or down" in title and "btc-updown-5m" not in slug)):
+                continue
+            if SKIP_BTC_5M and "btc-updown-5m" in slug:
                 continue
         cid = pos.get("conditionId") or pos.get("condition_id")
         if not cid:
@@ -686,11 +722,12 @@ async def try_redeem_all(client, relayer, wallet: str):
         _redeem_markets[cid]["neg_risk"] = nr
         _redeem_markets[cid]["title"] = (pos.get("title") or pos.get("slug") or "?")[:50]
 
+    # On-chain solo si está habilitado explícitamente (por defecto false para copy_trader; gas solo para 5m).
     now_ts = time.time()
-    if _use_onchain_next_redeem_pass or now_ts < _onchain_until_ts:
+    if REDEEM_ONCHAIN_ENABLED and (_use_onchain_next_redeem_pass or now_ts < _onchain_until_ts):
         if _use_onchain_next_redeem_pass:
             _onchain_until_ts = now_ts + REDEEM_ONCHAIN_COOLDOWN_SECONDS
-            log.info(" %s[REDEEM]%s On-chain 1h (%.0f s) — luego relayer", C.C, C.X, REDEEM_ONCHAIN_COOLDOWN_SECONDS)
+            log.info(" %s[REDEEM]%s On-chain %.0fs — luego relayer", C.C, C.X, REDEEM_ONCHAIN_COOLDOWN_SECONDS)
         _use_onchain_next_redeem_pass = False
         redeemed_list = []
         redeemed_this_run = 0
@@ -701,7 +738,9 @@ async def try_redeem_all(client, relayer, wallet: str):
                 continue
             if not info.get("closed"):
                 continue
-            total_bal = sum(check_token_balance(client, tid) for tid in info["token_ids"])
+            token_ids = list(info["token_ids"])
+            balances = await asyncio.gather(*[asyncio.to_thread(check_token_balance, client, tid) for tid in token_ids])
+            total_bal = sum(balances)
             if total_bal <= 0:
                 info["redeemed"] = True
                 continue
@@ -709,7 +748,7 @@ async def try_redeem_all(client, relayer, wallet: str):
             log.info(" %s[REDEEM]%s %s (balance %.1f) → on-chain", C.C, C.X, title, total_bal)
             try:
                 from src.redeem_onchain import redeem_one_market_onchain
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 ok_onchain, tx_hash, gas_pol = await loop.run_in_executor(
                     None,
                     lambda c=cid, neg=info.get("neg_risk", False): redeem_one_market_onchain(c, neg),
@@ -751,7 +790,9 @@ async def try_redeem_all(client, relayer, wallet: str):
             continue
         if not info.get("closed"):
             continue
-        total_bal = sum(check_token_balance(client, tid) for tid in info["token_ids"])
+        token_ids = list(info["token_ids"])
+        balances = await asyncio.gather(*[asyncio.to_thread(check_token_balance, client, tid) for tid in token_ids])
+        total_bal = sum(balances)
         if total_bal <= 0:
             info["redeemed"] = True
             continue
@@ -768,9 +809,12 @@ async def try_redeem_all(client, relayer, wallet: str):
                 log.info(" %s[Redeemed]%s %s (1 tx)", C.C, C.X, title)
             else:
                 SESSION_STATS["redeem_failed"] += 1
-                if err_code == "429" and AUTO_ONCHAIN_ON_429:
-                    _use_onchain_next_redeem_pass = True
-                    log.warning(" [REDEEM] Relayer límite diario (429) — próximo ciclo redeem on-chain")
+                if err_code == "429":
+                    if REDEEM_ONCHAIN_ENABLED and AUTO_ONCHAIN_ON_429:
+                        _use_onchain_next_redeem_pass = True
+                        log.warning(" [REDEEM] Relayer 429 — próximo ciclo redeem on-chain")
+                    else:
+                        log.warning(" [REDEEM] Relayer 429 — reintento en próximo ciclo (on-chain desactivado)")
                 else:
                     log.info(" %s[Redeem failed]%s %s (1 tx)", C.C, C.X, title)
             if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
@@ -899,23 +943,25 @@ async def run():
             log.info(" %sWallet OK (min $%.0f balance + $5 allowance, reserve $%.0f).%s", C.G, min_bal, MIN_WALLET_RESERVE, C.X)
     log.info("%sCopy-trader active: %d trader(s), redeem %s%s",
              C.B, len(user_addresses), "gasless" if relayer else "desactivado", C.X)
+    if not REDEEM_ONCHAIN_ENABLED:
+        log.info(" %sRedeem on-chain desactivado (solo relayer). Gas reservado para bot 5m.%s", C.Y, C.X)
+    if SKIP_BTC_5M:
+        log.info(" %sSkip BTC 5m activo (no copiar btc-updown-5m; evita conflicto con place_45_5m).%s", C.Y, C.X)
     _start_redeem_r_listener()
     if sys.stdin.isatty():
         log.info(" %sConsola: pulsa **r** para Redeem all.%s", C.Y, C.X)
     copy_usd = _copy_usd_amount()
     if COPY_STRATEGY == "PERCENTAGE":
-        log.info(" %sSTRATEGY=%s | TOTAL $%.0f | COPY %s%% -> $%.2f/order (min $%.2f max $%.2f) | max $%.2f/market | POLL %.2fs | REDEEM %ds%s",
-                 C.Y, COPY_STRATEGY, COPY_TOTAL_BUDGET, COPY_SIZE, copy_usd, MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD,
-                 MAX_POSITION_SIZE_USD, FETCH_INTERVAL, REDEEM_INTERVAL, C.X)
+        log.info(" %sSTRATEGY=%s | TOTAL $%.0f | COPY %s%% -> $%.2f/order | max $%.2f/market | max %s mercados | POLL %.2fs | REDEEM %ds%s",
+                 C.Y, COPY_STRATEGY, COPY_TOTAL_BUDGET, COPY_SIZE, copy_usd, MAX_POSITION_SIZE_USD,
+                 MAX_MARKETS or "∞", FETCH_INTERVAL, REDEEM_INTERVAL, C.X)
     else:
         log.info(" %sTOTAL $%.0f | COPY %.0f%% max $%.2f/market -> $%.2f | POLL %.2fs | REDEEM %ds (max %s/run) | limit=%s | max_buys=%s | skip_btc_15m=%s%s",
                  C.Y, COPY_TOTAL_BUDGET, COPY_PCT, COPY_MAX_USD_PER_MARKET, copy_usd, FETCH_INTERVAL, REDEEM_INTERVAL,
-                 MAX_REDEEMS_PER_RUN or "∞", ACTIVITY_LIMIT, MAX_BUYS_PER_MARKET or "sin limite", SKIP_BTC_15M, C.X)
+                 MAX_REDEEMS_PER_RUN or "∞", ACTIVITY_LIMIT, MAX_BUYS_PER_MARKET or "sin limite", f"skip_btc_15m={SKIP_BTC_15M} skip_btc_5m={SKIP_BTC_5M}", C.X)
     log.info(" %s[Informed Trader Filters] min_trade=$%.2f | max_age=%ds | max_slippage=%.0f%% | price=[%.2f,%.2f] | skip_arb=%s%s",
              C.B, COPY_MIN_TRADE_USD, COPY_MAX_AGE_SECONDS, COPY_MAX_SLIPPAGE * 100,
              COPY_PRICE_MIN, COPY_PRICE_MAX, COPY_SKIP_ARB_PATTERN, C.X)
-    if PREVIEW_MODE:
-        log.info(" PREVIEW MODE: True — no orders or redeem executed, only shows what would be done")
 
     last_ts_by_user: dict[str, int] = {}
     last_redeem_ts = 0.0
@@ -933,8 +979,8 @@ async def run():
             loop_count += 1
             if loop_count % 12 == 0:
                 log.info(" %s[copy_trader] ▶ Activo | poll #%d%s", C.G, loop_count, C.X)
-            # Balance disponible: mínimo entre límite total y (balance - reserva)
-            clob_bal, _ = get_collateral_balance_allowance(client)
+            # Balance disponible (to_thread para no bloquear el loop, igual que 5m)
+            clob_bal, _ = await asyncio.to_thread(get_collateral_balance_allowance, client)
             raw_available = max(0.0, clob_bal - MIN_WALLET_RESERVE) if clob_bal >= 0 else 0.0
             available_usd = min(COPY_TOTAL_BUDGET, raw_available)
             # Mapas de posición por mercado/asset para MAX_POSITION_SIZE_USD
@@ -949,14 +995,11 @@ async def run():
             # --- Redeem periódico ---
             elif relayer and proxy and (float(now) - float(last_redeem_ts)) >= float(REDEEM_INTERVAL):
                 last_redeem_ts = now
-                if PREVIEW_MODE:
-                    log.info(" [PREVIEW] Would run redeem")
-                else:
-                    await try_redeem_all(client, relayer, proxy)
+                await try_redeem_all(client, relayer, proxy)
 
-            # --- Poll activity y ejecutar trades (SELL antes que BUY para seguir su salida rapido) ---
-            for user in user_addresses:
-                trades = await fetch_activity(user)
+            # --- Poll activity en paralelo (misma lógica/velocidad que bot 5m) ---
+            trades_per_user = await asyncio.gather(*[fetch_activity(u) for u in user_addresses])
+            for user, trades in zip(user_addresses, trades_per_user):
                 if not trades:
                     continue
                 def _ts(t):
@@ -1002,6 +1045,9 @@ async def run():
                     if SKIP_BTC_15M and ("btc-updown-15m" in (slug or "").lower() or "btc-updown-15m" in (str(t.get("title") or "")).lower()):
                         log.debug("Skip %s (BTC 15m, use place_45)", slug)
                         continue
+                    if SKIP_BTC_5M and ("btc-updown-5m" in (slug or "").lower() or "btc-updown-5m" in (str(t.get("title") or "")).lower()):
+                        log.debug("Skip %s (BTC 5m, use place_45_5m)", slug)
+                        continue
                     if side == "BUY":
                         # --- Filtro: patrón arbitrajista ---
                         if asset in arb_assets:
@@ -1033,6 +1079,12 @@ async def run():
                         # Cap por posición en el mercado (MAX_POSITION_SIZE_USD)
                         cid = t.get("conditionId") or t.get("condition_id") or asset_to_cid.get(asset)
                         current_in_market = position_value_by_cid.get(cid, 0) if cid else position_value_by_asset.get(asset, 0)
+                        # Límite de mercados distintos: no abrir nuevo mercado si ya estamos en MAX_MARKETS
+                        if MAX_MARKETS > 0 and current_in_market <= 0:
+                            num_markets = sum(1 for v in position_value_by_cid.values() if v > 0)
+                            if num_markets >= MAX_MARKETS:
+                                log.debug("Skip BUY %s (max %d mercados, ya en %d)", slug, MAX_MARKETS, num_markets)
+                                continue
                         room = max(0.0, MAX_POSITION_SIZE_USD - current_in_market)
                         if room < MIN_ORDER_SIZE_USD:
                             log.debug("Skip BUY %s (position cap: room $%.2f < min $%.2f)", slug, room, MIN_ORDER_SIZE_USD)
@@ -1052,32 +1104,24 @@ async def run():
                         except (TypeError, ValueError):
                             pass
 
-                        if PREVIEW_MODE:
-                            log.info(" [PREVIEW] Would BUY %s $%.2f (trader_price=%.3f)",
-                                     slug, usd_amt, trader_price or 0)
-                        else:
-                            ok = place_buy(client, asset, usd_amt, slug, trader_price=trader_price)
-                            if ok:
-                                available_usd -= usd_amt
-                                # Actualizar mapa virtual para no superar MAX_POSITION en el mismo ciclo
-                                if cid:
-                                    position_value_by_cid[cid] = position_value_by_cid.get(cid, 0) + usd_amt
-                                position_value_by_asset[asset] = position_value_by_asset.get(asset, 0) + usd_amt
+                        ok = await asyncio.to_thread(place_buy, client, asset, usd_amt, slug, trader_price)
+                        if ok:
+                            available_usd -= usd_amt
+                            # Actualizar mapa virtual para no superar MAX_POSITION en el mismo ciclo
+                            if cid:
+                                position_value_by_cid[cid] = position_value_by_cid.get(cid, 0) + usd_amt
+                            position_value_by_asset[asset] = position_value_by_asset.get(asset, 0) + usd_amt
                         if MAX_BUYS_PER_MARKET:
                             buy_count_per_asset[asset] = n + 1
                     elif side == "SELL":
-                        my_positions = await fetch_positions(proxy)
                         my_pos = None
-                        for p in my_positions:
+                        for p in positions_this_cycle:
                             if str(p.get("asset") or p.get("assetId") or "") == asset and float(p.get("size") or 0) >= 0.5:
                                 my_pos = p
                                 break
                         if my_pos:
                             shares = float(my_pos.get("size") or 0)
-                            if PREVIEW_MODE:
-                                log.info(" [PREVIEW] Would SELL %s %.0f shares", slug, shares)
-                            else:
-                                sell_at_bid(client, asset, shares, slug)
+                            await asyncio.to_thread(sell_at_bid, client, asset, shares, slug)
 
             if loop_count > 0 and loop_count % 60 == 0:
                 positions = await fetch_positions(proxy) if proxy else []

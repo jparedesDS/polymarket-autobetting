@@ -64,6 +64,26 @@ def _ts_sec(t: dict) -> int:
     return int(ts)
 
 
+def _is_yes_up(t: dict) -> bool | None:
+    """True = Yes/Up, False = No/Down, None = no se puede inferir."""
+    out = t.get("outcome")
+    if isinstance(out, str):
+        u = out.upper()
+        if u in ("YES", "UP", "LONG", "TRUE", "1"):
+            return True
+        if u in ("NO", "DOWN", "SHORT", "FALSE", "0"):
+            return False
+    idx = t.get("outcomeIndex")
+    if idx is not None:
+        return int(idx) == 0  # convención: 0 = Yes/Up
+    title = (t.get("title") or t.get("slug") or "")
+    if " up " in title.lower() or title.lower().endswith(" up") or "up or down" in title.lower() and "down" not in title[:20]:
+        return True
+    if " down " in title.lower() or title.lower().endswith(" down"):
+        return False
+    return None
+
+
 def _this_month_range() -> tuple[int, int]:
     now = datetime.now(timezone.utc)
     start = datetime(now.year, now.month, 1, tzinfo=timezone.utc).timestamp()
@@ -91,6 +111,14 @@ def main():
     total_sell_usd = sum(float(t.get("usdcSize") or 0) for t in sells)
     n_buys = len(buys)
     n_sells = len(sells)
+
+    # Cantidad Yes/Up vs No/Down en la misma apuesta (por lado)
+    buys_yes_up = sum(1 for t in buys if _is_yes_up(t) is True)
+    buys_no_down = sum(1 for t in buys if _is_yes_up(t) is False)
+    buys_side_unknown = n_buys - buys_yes_up - buys_no_down
+    sells_yes_up = sum(1 for t in sells if _is_yes_up(t) is True)
+    sells_no_down = sum(1 for t in sells if _is_yes_up(t) is False)
+    sells_side_unknown = n_sells - sells_yes_up - sells_no_down
 
     cid_buy = set(t.get("conditionId") for t in buys if t.get("conditionId"))
     cid_sell = set(t.get("conditionId") for t in sells if t.get("conditionId"))
@@ -129,6 +157,17 @@ def main():
     print(f"  | {'Mercados con BUY y SELL (mismo conditionId)':<40} | {len(markets_both):>20} |")
     print(f"  | {'Mercados solo BUY (nunca SELL)':<40} | {len(markets_only_buy):>20} |")
     print("-" * 70)
+    print("  LADO DE LA APUESTA (Yes/Up vs No/Down)")
+    print("-" * 70)
+    print(f"  | {'BUY  Yes/Up':<40} | {buys_yes_up:>20} |")
+    print(f"  | {'BUY  No/Down':<40} | {buys_no_down:>20} |")
+    if buys_side_unknown:
+        print(f"  | {'BUY  (lado no identificado)':<40} | {buys_side_unknown:>20} |")
+    print(f"  | {'SELL Yes/Up':<40} | {sells_yes_up:>20} |")
+    print(f"  | {'SELL No/Down':<40} | {sells_no_down:>20} |")
+    if sells_side_unknown:
+        print(f"  | {'SELL (lado no identificado)':<40} | {sells_side_unknown:>20} |")
+    print("-" * 70)
     print()
     print("-" * 70)
     print("  POSICIONES (snapshot)")
@@ -140,6 +179,19 @@ def main():
     print()
     print("  CONCLUSIONES")
     print("-" * 70)
+    # ¿Resuelve más que vender? (mercados donde solo compró = suele esperar resolución; con SELL = vende)
+    n_solo_buy = len(markets_only_buy)
+    n_con_sell = len(markets_both)
+    if n_solo_buy + n_con_sell > 0:
+        pct_resuelve = 100 * n_solo_buy / (n_solo_buy + n_con_sell)
+        if pct_resuelve >= 60:
+            resuelve_veredict = "Sí — en la mayoría de mercados solo compra y no vende (hold to resolution)."
+        elif pct_resuelve >= 40:
+            resuelve_veredict = "Mixto — parte espera resolución, parte vende antes."
+        else:
+            resuelve_veredict = "No — en más mercados vende (SELL) que mercados donde solo compró."
+        print(f"  • ¿Suele resolver más que vender?  {resuelve_veredict}")
+        print(f"    (mercados solo BUY: {n_solo_buy}  |  mercados con SELL: {n_con_sell}  →  ~{pct_resuelve:.0f}% solo compra)")
     if n_sells == 0:
         print("  * Solo compra y espera cierre: NO hay ventas (SELL) en la actividad.")
         print("  * Estrategia: hold to resolution (redimir cuando resuelve).")
@@ -154,6 +206,9 @@ def main():
             print(f"  * En {len(markets_both)} mercado(s) tiene tanto BUY como SELL -> vende antes de cierre o al resolver.")
         if len(markets_only_buy) > 0:
             print(f"  * En {len(markets_only_buy)} mercado(s) solo ha comprado (aun no vende) -> puede estar esperando cierre o no vender.")
+    if buys_yes_up + buys_no_down > 0:
+        pct_up = 100 * buys_yes_up / (buys_yes_up + buys_no_down)
+        print(f"  • En compras: Yes/Up {buys_yes_up}  |  No/Down {buys_no_down}  (~{pct_up:.0f}% Up).")
     print()
     print("  Trackeo: usar esta misma address en COPY_TRADER_USER_ADDRESSES.")
     print("=" * 70)
@@ -166,7 +221,10 @@ def main():
     print("-" * 70)
     print(f"  ESTE MES ({month_name}) — USD por mercado (para COPY_TRADER_MAX_USD_PER_MARKET)")
     print("-" * 70)
-    by_market = defaultdict(lambda: {"slug": "?", "buy_usd": 0.0, "buy_count": 0, "sell_usd": 0.0, "sell_count": 0})
+    by_market = defaultdict(lambda: {
+        "slug": "?", "buy_usd": 0.0, "buy_count": 0, "buy_up": 0, "buy_dn": 0,
+        "sell_usd": 0.0, "sell_count": 0, "sell_up": 0, "sell_dn": 0,
+    })
     for t in buys_month:
         cid = t.get("conditionId") or t.get("asset") or "?"
         slug = (t.get("slug") or t.get("title") or "?")[:45]
@@ -176,6 +234,11 @@ def main():
         by_market[cid]["slug"] = slug
         by_market[cid]["buy_usd"] += usd
         by_market[cid]["buy_count"] += 1
+        side = _is_yes_up(t)
+        if side is True:
+            by_market[cid]["buy_up"] += 1
+        elif side is False:
+            by_market[cid]["buy_dn"] += 1
     for t in sells_month:
         cid = t.get("conditionId") or t.get("asset") or "?"
         slug = (t.get("slug") or t.get("title") or "?")[:45]
@@ -185,18 +248,27 @@ def main():
         by_market[cid]["slug"] = by_market[cid]["slug"] if by_market[cid]["slug"] != "?" else slug
         by_market[cid]["sell_usd"] += usd
         by_market[cid]["sell_count"] += 1
+        side = _is_yes_up(t)
+        if side is True:
+            by_market[cid]["sell_up"] += 1
+        elif side is False:
+            by_market[cid]["sell_dn"] += 1
     rows = []
     for cid, d in by_market.items():
         total_buy = d["buy_usd"]
         total_sell = d["sell_usd"]
         if total_buy <= 0 and total_sell <= 0:
             continue
-        rows.append((d["slug"], d["buy_count"], total_buy, d["sell_count"], total_sell))
+        rows.append((
+            d["slug"], d["buy_count"], total_buy, d["buy_up"], d["buy_dn"],
+            d["sell_count"], total_sell, d["sell_up"], d["sell_dn"],
+        ))
     rows.sort(key=lambda x: -x[2])
-    print(f"  | {'Slug (mercado)':<42} | {'N BUY':>6} | {'USD BUY':>10} | {'N SELL':>6} | {'USD SELL':>10} |")
-    print(f"  | {'-'*42} | {'-'*6} | {'-'*10} | {'-'*6} | {'-'*10} |")
-    for slug, n_buy, usd_buy, n_sell, usd_sell in rows[:30]:
-        print(f"  | {slug:<42} | {n_buy:>6} | ${usd_buy:>8.2f} | {n_sell:>6} | ${usd_sell:>8.2f} |")
+    print(f"  | {'Slug (mercado)':<36} | {'BUY':>6} | {'Up':>3} | {'Dn':>3} | {'USD':>8} | {'SELL':>5} | {'Up':>3} | {'Dn':>3} | {'USD':>8} |")
+    print(f"  | {'-'*36} | {'-'*6} | {'-'*3} | {'-'*3} | {'-'*8} | {'-'*5} | {'-'*3} | {'-'*3} | {'-'*8} |")
+    for r in rows[:30]:
+        slug, n_buy, usd_buy, buy_up, buy_dn, n_sell, usd_sell, sell_up, sell_dn = r
+        print(f"  | {slug:<36} | {n_buy:>6} | {buy_up:>3} | {buy_dn:>3} | ${usd_buy:>6.2f} | {n_sell:>5} | {sell_up:>3} | {sell_dn:>3} | ${usd_sell:>6.2f} |")
     if len(rows) > 30:
         print(f"  | ... y {len(rows) - 30} mercados mas")
     print("-" * 70)

@@ -80,6 +80,12 @@ PLACE_45_5M_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("PLACE_45_5M_GAMMA_HTTP
 PLACE_45_5M_AUTO_ONCHAIN_ON_429 = _env_bool("PLACE_45_5M_AUTO_ONCHAIN_ON_429", True)
 PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS = max(0, _env_int("PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS", 43200))
 PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN = max(0, _env_int("PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN", 1))
+# Si la tx del relayer lleva más de N s pendiente, intentar on-chain para ese mercado (no dejar dinero colgado)
+PLACE_45_5M_RELAYER_PENDING_TIMEOUT_SECONDS = max(60, _env_int("PLACE_45_5M_RELAYER_PENDING_TIMEOUT_SECONDS", 120))
+
+# Barrido on-chain cada hora (Data API redeemable → on-chain). En punto (minuto 0) por defecto.
+PLACE_45_5M_HOURLY_ONCHAIN_SWEEP = _env_bool("PLACE_45_5M_HOURLY_ONCHAIN_SWEEP", True)
+PLACE_45_5M_HOURLY_SWEEP_MINUTE = max(0, min(59, _env_int("PLACE_45_5M_HOURLY_SWEEP_MINUTE", 0)))
 
 # Reserva y auto-approve
 PLACE_45_5M_MIN_WALLET_RESERVE = max(1.0, min(1000.0, _env_float("PLACE_45_5M_MIN_WALLET_RESERVE", 50.0)))

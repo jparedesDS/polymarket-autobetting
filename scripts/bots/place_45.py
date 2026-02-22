@@ -1355,13 +1355,11 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     pos_val    = sum(m["value"] for m in merged)
     total      = (usdc + pos_val) if usdc >= 0 else pos_val
 
-    _roi            = None
     _baseline_total = None
     try:
-        from src.bot.balance_log import update_bot_balance, get_roi, get_bot_balance
+        from src.bot.balance_log import update_bot_balance, get_bot_balance
         update_bot_balance("place_45", usdc if usdc >= 0 else None, total, len(positions))
-        _roi = get_roi(total)
-        _bb  = get_bot_balance("place_45")
+        _bb = get_bot_balance("place_45")
         if _bb and _bb.get("baseline_total"):
             _baseline_total = float(_bb["baseline_total"])
     except Exception:
@@ -1386,7 +1384,7 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     # ── RENDIMIENTO / ROI ───────────────────────────────────────────────────
     gain_est  = SESSION_STATS.get("total_gain_estimate", 0.0)
     cost_est  = SESSION_STATS.get("total_cost_estimate", 0.0)
-    has_perf  = _roi or (_baseline_total is not None) or gain_est > 0
+    has_perf  = (_baseline_total is not None) or gain_est > 0
     if has_perf:
         _sect("Rendimiento")
         if gain_est > 0 or cost_est > 0:
@@ -1400,11 +1398,6 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
             sign = "+" if ses_pnl >= 0 else ""
             arr  = "▲" if ses_pnl >= 0 else "▼"
             _bl(f"   {arr} {'Desde inicio':<14} {col}{sign}${ses_pnl:.2f}  ({sign}{ses_pct:.1f}%){C.X}")
-        if _roi:
-            pnl_col = C.G if _roi["pnl"] >= 0 else C.R
-            sign    = "+" if _roi["pnl"] >= 0 else ""
-            arr     = "▲" if _roi["pnl"] >= 0 else "▼"
-            _bl(f"   {arr} {'Desde ' + _roi['start_date']:<14} {pnl_col}{sign}${_roi['pnl']:.2f}  ({sign}{_roi['roi_pct']:.1f}%){C.X}")
 
     # ── ACTIVIDAD ───────────────────────────────────────────────────────────
     _sect("Actividad")
@@ -1930,14 +1923,11 @@ async def run():
                     f"  S={_sum:.3f}{_sig}"
                 )
             mkt_str = f"  {C.B}|{C.X}  ".join(parts) if parts else f"{C.B}(sin datos WS){C.X}"
-            try:
-                from src.bot.balance_log import get_roi as _get_roi
-                _roi_c = _get_roi(_cb)
-                _roi_str = (
-                    f"  {C.G if _roi_c['pnl'] >= 0 else C.R}"
-                    f"ROI {'+' if _roi_c['pnl'] >= 0 else ''}{_roi_c['roi_pct']:.2f}%{C.X}"
-                ) if _roi_c else ""
-            except Exception:
+            # Solo ROI de esta sesión (15m), no global
+            if _session_start_bal > 0 and _cb >= 0:
+                _ses_pct = (_cb - _session_start_bal) / _session_start_bal * 100
+                _roi_str = f"  {C.G if _ses_pct >= 0 else C.R}ROI {'+' if _ses_pct >= 0 else ''}{_ses_pct:.2f}%{C.X}"
+            else:
                 _roi_str = ""
             log.info("%s#%d%s  %s  %sCLOB $%.2f%s%s",
                      C.B, loop_count, C.X, mkt_str, C.Y, _cb, C.X, _roi_str)

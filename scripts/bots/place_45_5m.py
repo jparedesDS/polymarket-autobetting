@@ -48,6 +48,9 @@ from src.config import (
     PLACE_45_5M_AUTO_ONCHAIN_ON_429 as AUTO_ONCHAIN_ON_429,
     PLACE_45_5M_REDEEM_ONCHAIN_COOLDOWN_SECONDS as REDEEM_ONCHAIN_COOLDOWN_SECONDS,
     PLACE_45_5M_REDEEM_FAILURES_BEFORE_ONCHAIN as REDEEM_FAILURES_BEFORE_ONCHAIN,
+    PLACE_45_5M_RELAYER_PENDING_TIMEOUT_SECONDS as RELAYER_PENDING_TIMEOUT_SECONDS,
+    PLACE_45_5M_HOURLY_ONCHAIN_SWEEP as HOURLY_ONCHAIN_SWEEP,
+    PLACE_45_5M_HOURLY_SWEEP_MINUTE as HOURLY_SWEEP_MINUTE,
     PLACE_45_5M_MIN_WALLET_RESERVE as MIN_WALLET_RESERVE,
     PLACE_45_5M_AUTO_APPROVE as _CONFIG_AUTO_APPROVE,
     TELEGRAM_ALLOWED_CHAT_IDS,
@@ -58,6 +61,7 @@ from src.bot.ws_book_feed import WSBookFeed
 from src.bot.ws_btc_price_feed import WSBtcPriceFeed
 from src.polygon_rpc import get_polygon_w3
 from src.utils.alerts import push_alert as _alert
+from src.utils.format_currency import format_usd
 
 # --- Logging setup ---
 LOG_DIR.mkdir(exist_ok=True)
@@ -219,15 +223,15 @@ def apply_kelly_sizing(usdc_balance: float) -> tuple[float, int, int]:
     ev_col         = C.G if ev_trade > 0 else C.R
 
     log.info("%s── Kelly 5m ──────────────────────────────────────────%s", C.B, C.X)
-    log.info(" Bankroll MetaMask : $%.2f USDC.e", usdc_balance)
+    log.info(" Bankroll MetaMask : %s USDC.e", format_usd(usdc_balance))
     log.info(" Kelly f*          : %.0f%% por mercado  (env: PLACE_45_5M_KELLY_FRACTION)", KELLY_FRACTION * 100)
-    log.info(" Budget/mercado    : $%.2f  (= $%.2f × %.0f%%)", budget, usdc_balance, KELLY_FRACTION * 100)
-    log.info(" Exposición total  : $%.2f  (%.0f%% bankroll, %d mercados máx)",
-             total_exp, total_pct, MAX_MARKETS_EXPOSURE)
-    log.info(" Shares UP/DN      : %d + %d @ $%.2f", shares_up, shares_down, PRICE)
-    log.info(" Edge si ambos     : +%.1f%%  (par completo @ $%.2f)", edge_pct, PRICE)
-    log.info(" Bail si uno llena : %.1f%%  (vende ~$%.3f neto @ bail=%.2f, taker fee %.2f%%)",
-             r_bail * 100, recovery_net, BAIL_PRICE, TAKER_FEE_AT_BAIL * 100)
+    log.info(" Budget/mercado    : %s  (= %s × %.0f%%)", format_usd(budget), format_usd(usdc_balance), KELLY_FRACTION * 100)
+    log.info(" Exposición total  : %s  (%.0f%% bankroll, %d mercados máx)",
+             format_usd(total_exp), total_pct, MAX_MARKETS_EXPOSURE)
+    log.info(" Shares UP/DN      : %d + %d @ %s", shares_up, shares_down, format_usd(PRICE))
+    log.info(" Edge si ambos     : +%.1f%%  (par completo @ %s)", edge_pct, format_usd(PRICE))
+    log.info(" Bail si uno llena : %.1f%%  (vende ~%s neto @ bail=%.2f, taker fee %.2f%%)",
+             r_bail * 100, format_usd(recovery_net, decimals=3), BAIL_PRICE, TAKER_FEE_AT_BAIL * 100)
     log.info(" %sE[ROI]/trade      : %+.2f%%  (p_fill=%.0f%% bail=%.2f, fee incl.)%s",
              ev_col, ev_trade * 100, P_BOTH_FILL_MODEL * 100, BAIL_PRICE, C.X)
     log.info("%s─────────────────────────────────────────────────────%s", C.B, C.X)
@@ -323,6 +327,50 @@ async def fetch_positions(wallet: str) -> list:
     except Exception as e:
         log.debug("fetch_positions: %s", e)
         return []
+
+
+async def fetch_redeemable_from_data_api(wallet_address: str) -> list[dict]:
+    """Lista de posiciones redimibles (redeemable=true). Misma fuente que Telegram Redeem Onchain.
+    Devuelve [{"conditionId": str, "neg_risk": bool, "slug": str}, ...] por condition_id único.
+    """
+    if not (wallet_address or wallet_address.strip()):
+        return []
+    by_condition: dict[str, dict] = {}
+    offset = 0
+    limit = 500
+    timeout = max(15, DATA_API_HTTP_TIMEOUT or 5)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as c:
+            while True:
+                r = await c.get(
+                    POSITIONS_URL,
+                    params={"user": wallet_address, "redeemable": "true", "limit": limit, "offset": offset},
+                )
+                r.raise_for_status()
+                positions = r.json()
+                if not positions:
+                    break
+                for pos in positions:
+                    cid = (pos.get("conditionId") or pos.get("condition_id") or "").strip()
+                    if not cid:
+                        continue
+                    neg = pos.get("negativeRisk", pos.get("negRisk", False))
+                    if cid not in by_condition:
+                        by_condition[cid] = {
+                            "conditionId": cid,
+                            "neg_risk": neg,
+                            "slug": (pos.get("slug") or pos.get("eventSlug") or cid[:16])[:60],
+                        }
+                if len(positions) < limit:
+                    break
+                offset += limit
+                if offset >= 10000:
+                    break
+                await asyncio.sleep(0.2)
+    except Exception as e:
+        log.debug("[REDEEM] fetch_redeemable_from_data_api: %s", e)
+        return []
+    return list(by_condition.values())
 
 
 def _ask_depth_at(ws_feed, token_id: str, max_price: float) -> float:
@@ -568,8 +616,8 @@ async def place_order(client, token_id: str, side_label: str, shares: float, pri
                 SESSION_STATS["orders_placed"] += 1
                 SESSION_STATS["total_cost_estimate"] += cost
                 retry_s = f" (retry {_attempt})" if _attempt else ""
-                log.info(" %s[BUY]%s %s %.0f @ %.2f [%s] cost=$%.2f%s",
-                         C.G, C.X, side_label, shares, price, oid[:12], cost, retry_s)
+                log.info(" %s[BUY]%s %s %.0f @ %.2f [%s] cost=%s%s",
+                         C.G, C.X, side_label, shares, price, oid[:12], format_usd(cost), retry_s)
                 return oid
             else:
                 SESSION_STATS["orders_failed"] += 1
@@ -668,8 +716,9 @@ def check_ctf_allowance(wallet_address: str) -> bool:
             Web3.to_checksum_address(wallet_address),
             Web3.to_checksum_address(_EXCHANGE),
         ).call()
-    except Exception:
-        return True  # Si no podemos verificar, asumimos OK
+    except Exception as e:
+        log.debug("check_ctf_allowance no pudo verificar on-chain: %s", e)
+        return False  # No asumir OK si falla RPC — evita decir "CTF OK" y luego fallar SELL
 
 
 async def sell_at_bid(
@@ -715,7 +764,7 @@ async def sell_at_bid(
                 C.R, C.X, side_label, best_bid, MIN_BAIL_BID,
             )
         else:
-            log.info(" %s[SELL]%s %s %.0f @ %.2f est. PnL $%.2f", C.R, C.X, side_label, shares, best_bid, pnl_est)
+            log.info(" %s[SELL]%s %s %.0f @ %.2f est. PnL %s", C.R, C.X, side_label, shares, best_bid, format_usd(pnl_est, signed=True))
         log.debug("[BAIL_SELL] side=%s shares=%.0f bid=%.4f pnl_est=$%.2f", side_label, shares, best_bid, pnl_est)
 
         # 2. Crear y enviar orden (fee_rate_bps requerido en mercados 5m desde feb 2026)
@@ -734,7 +783,7 @@ async def sell_at_bid(
         oid = result.get("orderID", result.get("id", ""))
         if oid:
             SESSION_STATS["total_gain_estimate"] += pnl_est
-            log.info(" %s[SELL placed]%s [%s] est. PnL $%.2f", C.R, C.X, oid[:12], pnl_est)
+            log.info(" %s[SELL placed]%s [%s] est. PnL %s", C.R, C.X, oid[:12], format_usd(pnl_est, signed=True))
             return oid
         else:
             _stat_error({"type": "sell_no_order_id", "side": side_label})
@@ -791,13 +840,15 @@ async def check_bail_out(
     ws_feed: WSBookFeed,
     past_markets: dict,
     btc_feed: "WSBtcPriceFeed | None" = None,
-):
+) -> bool:
     """Si un lado supera BAIL_PRICE y el otro no llenó → cancel + sell.
+    Retorna True si se ejecutó al menos un bail (para que el caller recalc Kelly/balance).
 
     Señales (en orden de ventaja temporal):
     1. [BAIL-BTC]  — BTC movió >=BAIL_BTC_PCT% contra la posición (RTDS, más adelantada)
     2. [BAIL-OUT]  — ask del lado ganador > BAIL_PRICE (libro CLOB, best_bid_ask push)
     """
+    any_bail_done = False
     for ts, info in list(past_markets.items()):
         if info.get("bailed") or info.get("redeemed"):
             continue
@@ -886,7 +937,9 @@ async def check_bail_out(
                 _alert(f"🔴 [5m] BAIL-BTC UP {up_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling UP %.0f", C.R, C.X, up_bal)
                 bail = await _do_bail(client, ws_feed, up_token, dn_token, up_token, "UP", up_bal)
-                if not bail:
+                if bail:
+                    any_bail_done = True
+                else:
                     _alert(f"🚨 [5m] BAIL-OUT FALLIDO (UP) — venta no ejecutada para {_title_short}", "error", "place_45_5m")
             elif btc_bail_side == "DN" and dn_bal >= 0.5:
                 info["bailed"] = True
@@ -894,7 +947,9 @@ async def check_bail_out(
                 _alert(f"🔴 [5m] BAIL-BTC DN {dn_bal:.0f}sh — {_title_short} (bail #{SESSION_STATS['bail_outs']})", "warn", "place_45_5m")
                 log.info(" %s[BAIL-BTC]%s Selling DN %.0f", C.R, C.X, dn_bal)
                 bail = await _do_bail(client, ws_feed, up_token, dn_token, dn_token, "DN", dn_bal)
-                if not bail:
+                if bail:
+                    any_bail_done = True
+                else:
                     _alert(f"🚨 [5m] BAIL-OUT FALLIDO (DN) — venta no ejecutada para {_title_short}", "error", "place_45_5m")
 
         if not bail and clob_bail_needed:
@@ -907,7 +962,9 @@ async def check_bail_out(
                                 C.R, C.X, dn_ask, max(0.0, 1.0 - dn_ask - 0.03))
                 log.info(" %s[BAIL-OUT]%s Selling UP %.0f (DN ask=%.2f>=%.2f)", C.M, C.X, up_bal, dn_ask, BAIL_PRICE)
                 bail = await _do_bail(client, ws_feed, up_token, dn_token, up_token, "UP", up_bal)
-                if not bail:
+                if bail:
+                    any_bail_done = True
+                else:
                     _alert(f"🚨 [5m] BAIL-OUT FALLIDO (UP CLOB) — venta no ejecutada para {_title_short}", "error", "place_45_5m")
             elif up_ask is not None and up_ask >= BAIL_PRICE and up_bal == 0 and dn_bal >= 0.5:
                 info["bailed"] = True
@@ -918,11 +975,15 @@ async def check_bail_out(
                                 C.R, C.X, up_ask, max(0.0, 1.0 - up_ask - 0.03))
                 log.info(" %s[BAIL-OUT]%s Selling DN %.0f (UP ask=%.2f>=%.2f)", C.M, C.X, dn_bal, up_ask, BAIL_PRICE)
                 bail = await _do_bail(client, ws_feed, up_token, dn_token, dn_token, "DN", dn_bal)
-                if not bail:
+                if bail:
+                    any_bail_done = True
+                else:
                     _alert(f"🚨 [5m] BAIL-OUT FALLIDO (DN CLOB) — venta no ejecutada para {_title_short}", "error", "place_45_5m")
 
         if bail and SESSION_STATS["bail_outs"] >= 3 and SESSION_STATS["bail_outs"] % 3 == 0:
             _alert(f"🚨 [5m] Racha de {SESSION_STATS['bail_outs']} bail-outs en esta sesión — considera pausar y revisar", "error", "place_45_5m")
+
+    return any_bail_done
 
 
 async def redeem_market(
@@ -1065,14 +1126,38 @@ async def try_redeem_all(client, relayer, past_markets: dict):
 
 
 async def _try_redeem_all_inner(client, relayer, past_markets: dict):
-    """Lógica interna de redeem (llamada bajo _redeem_lock)."""
+    """Lógica interna de redeem (llamada bajo _redeem_lock).
+    Usa la misma fuente que Telegram: Data API redeemable=true, para no depender solo de past_markets/closed.
+    """
     global _use_onchain_next_redeem_pass, _onchain_until_ts, _relayer_consecutive_failures
 
+    from src.redeem_onchain import redeem_one_market_onchain
+
     now_ts = time.time()
-    if _use_onchain_next_redeem_pass or now_ts < _onchain_until_ts:
+    pending = [ts for ts, inf in past_markets.items() if not inf.get("redeemed")]
+    wallet_address = (WALLET_ADDRESS or "").strip()
+    api_redeemable: list[dict] = []
+    if wallet_address:
+        api_redeemable = await fetch_redeemable_from_data_api(wallet_address)
+        if api_redeemable:
+            log.info(" %s[REDEEM]%s Data API: %d mercado(s) redimibles (misma fuente que Telegram)", C.C, C.X, len(api_redeemable))
+    log.info(" %s[REDEEM]%s pasada iniciada — %d mercados en past_markets, %d por reclamar",
+             C.C, C.X, len(past_markets), len(pending))
+    if not pending and not api_redeemable:
+        return
+    redeemed_condition_ids_this_pass: set[str] = set()
+    # Sin relayer (no Builder credentials) → usar siempre on-chain para que los redeems se ejecuten
+    use_onchain = (
+        _use_onchain_next_redeem_pass
+        or now_ts < _onchain_until_ts
+        or (relayer is None)
+    )
+    if use_onchain:
         if _use_onchain_next_redeem_pass:
             _onchain_until_ts = now_ts + REDEEM_ONCHAIN_COOLDOWN_SECONDS
             log.info(" %s[REDEEM]%s On-chain activado (cooldown %ds) — luego relayer", C.C, C.X, REDEEM_ONCHAIN_COOLDOWN_SECONDS)
+        elif relayer is None:
+            log.debug("[REDEEM] Sin relayer — pasada on-chain (gas POL)")
         _use_onchain_next_redeem_pass = False
         _relayer_consecutive_failures = 0  # reset: se dará otra oportunidad al relayer tras el cooldown
         redeemed = []
@@ -1088,7 +1173,7 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
             market_end_ts = ts + MARKET_INTERVAL
             if not info.get("closed") and now_ts > market_end_ts + 120:
                 info["closed"] = True
-                log.debug("[REDEEM] Mercado %s forzado closed por tiempo (on-chain path)", slug)
+                log.info(" %s[REDEEM]%s %s forzado closed por tiempo (end+2min)", C.C, C.X, slug)
             if info.get("closed") and info.get("up_token") and info.get("dn_token"):
                 mkt = info
             else:
@@ -1097,7 +1182,11 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
                 except Exception:
                     continue
                 info["closed"] = mkt["closed"]
-                if not mkt["closed"]:
+                if not mkt["closed"] and now_ts > market_end_ts + 120:
+                    info["closed"] = True
+                    mkt["closed"] = True
+                    log.info(" %s[REDEEM]%s %s forzado closed por tiempo (on-chain, API=False)", C.C, C.X, slug)
+                elif not mkt["closed"]:
                     continue
             up_bal, dn_bal = await asyncio.gather(
                 check_token_balance(client, mkt["up_token"]),
@@ -1106,7 +1195,8 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
             if up_bal <= 0 and dn_bal <= 0:
                 info["redeemed"] = True
                 continue
-            if not info.get("bailed") and not info.get("fill_classified"):
+            # Solo clasificar FILL (PAR COMPLETO / SINGLE LEG) en mercados donde nosotros entramos
+            if info.get("we_entered") and not info.get("bailed") and not info.get("fill_classified"):
                 info["fill_classified"] = True
                 if up_bal > 0 and dn_bal > 0:
                     SESSION_STATS["pairs_both_filled"] += 1
@@ -1126,8 +1216,7 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
                 continue
             attempted += 1
             try:
-                from src.redeem_onchain import redeem_one_market_onchain
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 ok_onchain, tx_hash, gas_pol = await loop.run_in_executor(
                     None,
                     lambda cid=cond_id_oc, neg=mkt.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
@@ -1136,6 +1225,7 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
                     SESSION_STATS["redemptions"] += 1
                     SESSION_STATS["total_gain_estimate"] += gain_est
                     info["redeemed"] = True
+                    redeemed_condition_ids_this_pass.add((cond_id_oc or "").strip())
                     redeemed.append(ts)
                     redeemed_this_run += 1
                     gas_str = f" gas {gas_pol:.4f} POL" if gas_pol else ""
@@ -1148,10 +1238,11 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
                     )
                 else:
                     SESSION_STATS["redeem_failed"] += 1
-                    log.warning(" [REDEEM] On-chain falló para este mercado")
+                    log.warning(" [REDEEM] On-chain falló para este mercado — se reintentará en la próxima pasada")
+                    _alert(f"⚠️ Redeem on-chain falló (est. ${gain_est:.2f}). Se reintentará en la próxima pasada.", "warn", "place_45_5m")
             except Exception as e:
                 SESSION_STATS["redeem_failed"] += 1
-                log.warning(" [REDEEM] On-chain error: %s", e)
+                log.warning(" [REDEEM] On-chain error: %s — se reintentará en la próxima pasada", e)
                 _alert(f"Redeem on-chain falló: {str(e)[:120]}", "error", "place_45_5m")
             if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
                 await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
@@ -1159,127 +1250,267 @@ async def _try_redeem_all_inner(client, relayer, past_markets: dict):
             log.info(" %s[Redeemed %d market(s) on-chain]%s", C.C, len(redeemed), C.X)
         elif attempted > 0:
             log.info(" %s[Redeem pass (on-chain): 0 ok]%s (%d tx)", C.C, C.X, attempted)
-        return
 
-    if not relayer:
-        return
-
+    # Relayer disponible: redeem gasless
     redeemed = []
-    redeemed_this_run = 0
     _pass_had_failure = False
-    # Ordenar por ts ascendente para no dejar antiguos sin reclamar
-    for ts, info in sorted(past_markets.items(), key=lambda x: x[0]):
-        if MAX_REDEEMS_PER_RUN and redeemed_this_run >= MAX_REDEEMS_PER_RUN:
-            log.info(" %s[REDEEM]%s límite por pasada (%d), resto en siguiente ciclo", C.Y, C.X, MAX_REDEEMS_PER_RUN)
-            break
-        if info.get("redeemed"):
-            continue
-
-        slug = f"{SLUG_PREFIX}-{ts}"
-
-        # Fallback temporal: si ya pasaron 2 min desde el cierre esperado, forzar closed=True
-        # sin depender del Gamma API (que puede tardar 15-60 min en actualizarse)
-        market_end_ts = ts + MARKET_INTERVAL
-        if not info.get("closed") and now_ts > market_end_ts + 120:
-            info["closed"] = True
-            log.debug("[REDEEM] Mercado %s forzado closed por tiempo (end=%d now=%d)",
-                      slug, market_end_ts, int(now_ts))
-
-        if info.get("closed") and info.get("up_token") and info.get("dn_token"):
-            mkt = info
-        else:
-            try:
-                mkt = await get_market_info(slug)
-            except Exception:
-                continue
-            info["closed"] = mkt["closed"]
-            if not mkt["closed"]:
+    if not relayer:
+        # Sin relayer: igualmente intentar redeem por Data API (misma fuente que Telegram)
+        pass
+    else:
+        redeemed_this_run = 0
+        # Ordenar por ts ascendente para no dejar antiguos sin reclamar
+        for ts, info in sorted(past_markets.items(), key=lambda x: x[0]):
+            if MAX_REDEEMS_PER_RUN and redeemed_this_run >= MAX_REDEEMS_PER_RUN:
+                log.info(" %s[REDEEM]%s límite por pasada (%d), resto en siguiente ciclo", C.Y, C.X, MAX_REDEEMS_PER_RUN)
+                break
+            if info.get("redeemed"):
                 continue
 
-        up_bal, dn_bal = await asyncio.gather(
-            check_token_balance(client, mkt["up_token"]),
-            check_token_balance(client, mkt["dn_token"]),
-        )
+            slug = f"{SLUG_PREFIX}-{ts}"
 
-        if up_bal <= 0 and dn_bal <= 0:
-            info["redeemed"] = True
-            continue
+            # Fallback temporal: si ya pasaron 2 min desde el cierre esperado, forzar closed=True
+            # sin depender del Gamma API (que puede tardar 15-60 min en actualizarse)
+            market_end_ts = ts + MARKET_INTERVAL
+            if not info.get("closed") and now_ts > market_end_ts + 120:
+                info["closed"] = True
+                log.info(" %s[REDEEM]%s %s forzado closed por tiempo (end+2min)", C.C, C.X, slug)
 
-        # --- Clasificación de fills (solo si no fue bail-out previo) ---
-        if not info.get("bailed") and not info.get("fill_classified"):
-            info["fill_classified"] = True
-            if up_bal > 0 and dn_bal > 0:
-                SESSION_STATS["pairs_both_filled"] += 1
-                log.info(" [FILL] PAR COMPLETO — UP=%.1f DN=%.1f (%s)", up_bal, dn_bal,
-                         mkt.get("title", slug)[:40])
+            if info.get("closed") and info.get("up_token") and info.get("dn_token"):
+                mkt = info
             else:
-                SESSION_STATS["pairs_one_filled"] += 1
-                filled_side = "UP" if up_bal > 0 else "DN"
-                log.info(" [FILL] SINGLE LEG — solo %s llenó (%.1f shares)", filled_side, max(up_bal, dn_bal))
+                try:
+                    mkt = await get_market_info(slug)
+                except Exception as e:
+                    log.debug("[REDEEM] get_market_info %s: %s", slug, e)
+                    continue
+                info["closed"] = mkt["closed"]
+                # Cuello de botella: API puede tardar 15–60 min en closed=True. Si ya pasó end+2min, forzar y reclamar (evitar bloqueo).
+                if not mkt["closed"] and now_ts > market_end_ts + 120:
+                    info["closed"] = True
+                    mkt["closed"] = True
+                    log.info(" %s[REDEEM]%s %s forzado closed por tiempo (API=False) → redeem", C.C, C.X, slug)
+                elif not mkt["closed"]:
+                    log.info(" %s[REDEEM]%s skip %s: API closed=False (esperar o forzar en próximo ciclo)",
+                             C.C, C.X, slug)
+                    continue
 
-        cost_est = (up_bal + dn_bal) * PRICE
-        gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
-        log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f",
-                 C.C, C.X, mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
-
-        cond_id = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
-        if not cond_id:
-            log.warning(" [REDEEM] condition_id vacío para %s — saltando", slug)
-            continue
-        pending_tx = info.get("pending_tx_id")
-        ok, err_code, new_tx_id = await redeem_market(
-            relayer, cond_id, mkt.get("neg_risk", False),
-            pending_tx_id=pending_tx,
-        )
-        if ok:
-            SESSION_STATS["redemptions"] += 1
-            SESSION_STATS["total_gain_estimate"] += gain_est
-            info["redeemed"] = True
-            info.pop("pending_tx_id", None)
-            redeemed.append(ts)
-            redeemed_this_run += 1
-            _relayer_consecutive_failures = 0  # reset en éxito
-            log.info(" %s[REDEEM OK]%s gain=$%.2f | total est=$%.2f", C.C, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
-            _tot = SESSION_STATS["total_gain_estimate"]
-            _roi = (100.0 * _tot / _session_start_bal) if _session_start_bal > 0 else 0.0
-            _alert(
-                f"✅ Redeem +${gain_est:.2f} | Sesión: +${_tot:.2f} (ROI +{_roi:.1f}%)",
-                "gain", "place_45_5m",
+            up_bal, dn_bal = await asyncio.gather(
+                check_token_balance(client, mkt["up_token"]),
+                check_token_balance(client, mkt["dn_token"]),
             )
-        elif new_tx_id:
-            info["pending_tx_id"] = new_tx_id
-            log.debug("[REDEEM] tx pendiente guardado: %s", new_tx_id[:20])
-        else:
-            info.pop("pending_tx_id", None)
-            SESSION_STATS["redeem_failed"] += 1
-            _pass_had_failure = True
-            if err_code == "429" and AUTO_ONCHAIN_ON_429:
+
+            if up_bal <= 0 and dn_bal <= 0:
+                info["redeemed"] = True
+                log.debug("[REDEEM] skip %s: sin posiciones (UP=0 DN=0)", slug)
+                continue
+
+            # --- Clasificación de fills solo en mercados donde nosotros entramos ---
+            if info.get("we_entered") and not info.get("bailed") and not info.get("fill_classified"):
+                info["fill_classified"] = True
+                if up_bal > 0 and dn_bal > 0:
+                    SESSION_STATS["pairs_both_filled"] += 1
+                    log.info(" [FILL] PAR COMPLETO — UP=%.1f DN=%.1f (%s)", up_bal, dn_bal,
+                             mkt.get("title", slug)[:40])
+                else:
+                    SESSION_STATS["pairs_one_filled"] += 1
+                    filled_side = "UP" if up_bal > 0 else "DN"
+                    log.info(" [FILL] SINGLE LEG — solo %s llenó (%.1f shares)", filled_side, max(up_bal, dn_bal))
+
+            cost_est = (up_bal + dn_bal) * PRICE
+            gain_est = max(up_bal, dn_bal) * 1.0 - cost_est
+            log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f",
+                     C.C, C.X, mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
+
+            cond_id = mkt.get("conditionId") or mkt.get("condition_id") or info.get("condition_id", "")
+            if not cond_id:
+                log.warning(" [REDEEM] condition_id vacío para %s — saltando", slug)
+                continue
+
+            # Si la tx del relayer lleva demasiado tiempo pendiente → fallback on-chain (no dejar dinero colgado)
+            try_onchain_fallback = False
+            pending_tx = info.get("pending_tx_id")
+            pending_ts = info.get("pending_tx_ts") or 0
+            if pending_tx and (now_ts - pending_ts) >= RELAYER_PENDING_TIMEOUT_SECONDS:
+                info.pop("pending_tx_id", None)
+                info.pop("pending_tx_ts", None)
+                try_onchain_fallback = True
+                log.info(" %s[REDEEM]%s %s tx relayer pendiente >%ds — fallback on-chain", C.C, C.X, slug, RELAYER_PENDING_TIMEOUT_SECONDS)
+
+            if not try_onchain_fallback:
+                ok, err_code, new_tx_id = await redeem_market(
+                    relayer, cond_id, mkt.get("neg_risk", False),
+                    pending_tx_id=pending_tx,
+                )
+                if ok:
+                    SESSION_STATS["redemptions"] += 1
+                    SESSION_STATS["total_gain_estimate"] += gain_est
+                    info["redeemed"] = True
+                    redeemed_condition_ids_this_pass.add((cond_id or "").strip())
+                    info.pop("pending_tx_id", None)
+                    info.pop("pending_tx_ts", None)
+                    redeemed.append(ts)
+                    redeemed_this_run += 1
+                    _relayer_consecutive_failures = 0  # reset en éxito
+                    log.info(" %s[REDEEM OK]%s gain=$%.2f | total est=$%.2f", C.C, C.X, gain_est, SESSION_STATS["total_gain_estimate"])
+                    _tot = SESSION_STATS["total_gain_estimate"]
+                    _roi = (100.0 * _tot / _session_start_bal) if _session_start_bal > 0 else 0.0
+                    _alert(
+                        f"✅ Redeem +${gain_est:.2f} | Sesión: +${_tot:.2f} (ROI +{_roi:.1f}%)",
+                        "gain", "place_45_5m",
+                    )
+                elif new_tx_id:
+                    info["pending_tx_id"] = new_tx_id
+                    info["pending_tx_ts"] = now_ts
+                    log.debug("[REDEEM] tx pendiente guardado: %s", new_tx_id[:20])
+                else:
+                    info.pop("pending_tx_id", None)
+                    info.pop("pending_tx_ts", None)
+                    _pass_had_failure = True
+                    if err_code == "429" and AUTO_ONCHAIN_ON_429:
+                        _use_onchain_next_redeem_pass = True
+                        _relayer_consecutive_failures = 0
+                        log.warning(" [REDEEM] Relayer límite diario (429) — fallback on-chain este mercado")
+                    else:
+                        log.warning(" [5m][REDEEM] fallo relayer (err=%s) — fallback on-chain este mercado", err_code or "unknown")
+                    try_onchain_fallback = True
+
+            # Fallback on-chain por mercado: relayer no entregó (pendiente demasiado o fallo) → reclamar siempre
+            if try_onchain_fallback:
+                log.info(" %s[REDEEM]%s %s (UP=%.1f, DN=%.1f) est. gain=$%.2f → on-chain (fallback)",
+                         C.C, C.X, mkt.get("title", slug)[:50], up_bal, dn_bal, gain_est)
+                try:
+                    loop = asyncio.get_running_loop()
+                    ok_onchain, tx_hash, gas_pol = await loop.run_in_executor(
+                        None,
+                        lambda cid=cond_id, neg=mkt.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
+                    )
+                    if ok_onchain:
+                        SESSION_STATS["redemptions"] += 1
+                        SESSION_STATS["total_gain_estimate"] += gain_est
+                        info["redeemed"] = True
+                        redeemed_condition_ids_this_pass.add((cond_id or "").strip())
+                        redeemed.append(ts)
+                        redeemed_this_run += 1
+                        _relayer_consecutive_failures = 0
+                        gas_str = f" gas {gas_pol:.4f} POL" if gas_pol else ""
+                        log.info(" %s[REDEEM on-chain fallback]%s gain=$%.2f%s", C.C, C.X, gain_est, gas_str)
+                        _tot = SESSION_STATS["total_gain_estimate"]
+                        _roi = (100.0 * _tot / _session_start_bal) if _session_start_bal > 0 else 0.0
+                        _alert(
+                            f"✅ Redeem +${gain_est:.2f} (on-chain) | Sesión: +${_tot:.2f} (ROI +{_roi:.1f}%)",
+                            "gain", "place_45_5m",
+                        )
+                    else:
+                        SESSION_STATS["redeem_failed"] += 1
+                        log.warning(" [REDEEM] On-chain fallback falló para %s — se reintentará en la próxima pasada", slug)
+                        _alert(f"⚠️ Redeem on-chain fallback falló (est. ${gain_est:.2f}). Se reintentará en la próxima pasada.", "warn", "place_45_5m")
+                except Exception as e:
+                    SESSION_STATS["redeem_failed"] += 1
+                    log.warning(" [REDEEM] On-chain fallback error: %s — se reintentará en la próxima pasada", e)
+                    _alert(f"Redeem on-chain fallback falló: {str(e)[:120]}", "error", "place_45_5m")
+
+            if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
+                await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
+
+        # Actualizar contador de fallos consecutivos (1 incremento por pasada)
+        if _pass_had_failure and not redeemed:
+            _relayer_consecutive_failures += 1
+            if (REDEEM_FAILURES_BEFORE_ONCHAIN > 0
+                    and _relayer_consecutive_failures >= REDEEM_FAILURES_BEFORE_ONCHAIN
+                    and AUTO_ONCHAIN_ON_429):
                 _use_onchain_next_redeem_pass = True
                 _relayer_consecutive_failures = 0
-                log.warning(" [REDEEM] Relayer límite diario (429) — próximo ciclo redeem on-chain")
+                log.warning(
+                    " [5m][REDEEM] %d pasadas fallidas relayer — cambiando a on-chain (cooldown %ds)",
+                    REDEEM_FAILURES_BEFORE_ONCHAIN, REDEEM_ONCHAIN_COOLDOWN_SECONDS,
+                )
+                _alert(f"⚠️ [5m] Relayer falló {REDEEM_FAILURES_BEFORE_ONCHAIN} pasadas seguidas — redeem on-chain activado", "warn", "place_45_5m")
+        elif redeemed:
+            _relayer_consecutive_failures = 0
+
+        if redeemed:
+            log.info(" %s[Redeemed %d market(s)]%s", C.C, len(redeemed), C.X)
+
+    # Pase rescate: Data API redeemable=true (misma fuente que Telegram). Redime on-chain lo no cubierto por past_markets.
+    if api_redeemable:
+        loop = asyncio.get_running_loop()
+        catchup_done = 0
+        for item in api_redeemable:
+            cid = (item.get("conditionId") or "").strip()
+            if not cid or cid in redeemed_condition_ids_this_pass:
+                continue
+            if MAX_REDEEMS_PER_RUN and catchup_done >= MAX_REDEEMS_PER_RUN:
+                log.info(" %s[REDEEM catch-up]%s límite por pasada (%d), resto en siguiente ciclo", C.Y, C.X, MAX_REDEEMS_PER_RUN)
+                break
+            slug_short = (item.get("slug") or cid[:16])[:50]
+            try:
+                ok_c, tx_h, gas_p = await loop.run_in_executor(
+                    None,
+                    lambda cid=cid, neg=item.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
+                )
+                if ok_c:
+                    redeemed_condition_ids_this_pass.add(cid)
+                    catchup_done += 1
+                    SESSION_STATS["redemptions"] += 1
+                    gas_s = f" gas {gas_p:.4f} POL" if gas_p else ""
+                    log.info(" %s[REDEEM catch-up Data API]%s %s OK%s", C.C, C.X, slug_short, gas_s)
+                    # Marcar en past_markets si existe este condition_id
+                    for _ts, _inf in past_markets.items():
+                        if (_inf.get("condition_id") or "").strip() == cid:
+                            _inf["redeemed"] = True
+                            break
+                else:
+                    log.warning(" [REDEEM catch-up] %s falló — reintento en próxima pasada", slug_short)
+            except Exception as e:
+                log.warning(" [REDEEM catch-up] %s error: %s — reintento en próxima pasada", slug_short, e)
+            if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
+                await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
+        if catchup_done:
+            log.info(" %s[Redeemed %d market(s) catch-up Data API]%s", C.C, catchup_done, C.X)
+
+
+async def _run_onchain_sweep_only(client, wallet_address: str, past_markets: dict) -> int:
+    """Barrido on-chain: Data API redeemable=true → redeem_one_market_onchain por cada uno.
+    Devuelve número de mercados redimidos. Usar bajo _redeem_lock (ej. barrido horario).
+    """
+    from src.redeem_onchain import redeem_one_market_onchain
+    if not (wallet_address or wallet_address.strip()):
+        return 0
+    api_redeemable = await fetch_redeemable_from_data_api(wallet_address)
+    if not api_redeemable:
+        return 0
+    loop = asyncio.get_running_loop()
+    done = 0
+    for item in api_redeemable:
+        if MAX_REDEEMS_PER_RUN and done >= MAX_REDEEMS_PER_RUN:
+            log.info(" %s[REDEEM barrido]%s límite por pasada (%d)", C.Y, C.X, MAX_REDEEMS_PER_RUN)
+            break
+        cid = (item.get("conditionId") or "").strip()
+        if not cid:
+            continue
+        slug_short = (item.get("slug") or cid[:16])[:50]
+        try:
+            ok_c, tx_h, gas_p = await loop.run_in_executor(
+                None,
+                lambda cid=cid, neg=item.get("neg_risk", False): redeem_one_market_onchain(cid, neg),
+            )
+            if ok_c:
+                done += 1
+                SESSION_STATS["redemptions"] += 1
+                gas_s = f" gas {gas_p:.4f} POL" if gas_p else ""
+                log.info(" %s[REDEEM barrido on-chain]%s %s OK%s", C.C, C.X, slug_short, gas_s)
+                for _ts, _inf in past_markets.items():
+                    if (_inf.get("condition_id") or "").strip() == cid:
+                        _inf["redeemed"] = True
+                        break
             else:
-                log.warning(" [5m][REDEEM] fallo relayer (err=%s)", err_code or "unknown")
+                log.warning(" [REDEEM barrido] %s falló", slug_short)
+        except Exception as e:
+            log.warning(" [REDEEM barrido] %s error: %s", slug_short, e)
         if RELAYER_DELAY_BETWEEN_REDEEMS > 0:
             await asyncio.sleep(RELAYER_DELAY_BETWEEN_REDEEMS)
-
-    # Actualizar contador de fallos consecutivos (1 incremento por pasada)
-    if _pass_had_failure and not redeemed:
-        _relayer_consecutive_failures += 1
-        if (REDEEM_FAILURES_BEFORE_ONCHAIN > 0
-                and _relayer_consecutive_failures >= REDEEM_FAILURES_BEFORE_ONCHAIN
-                and AUTO_ONCHAIN_ON_429):
-            _use_onchain_next_redeem_pass = True
-            _relayer_consecutive_failures = 0
-            log.warning(
-                " [5m][REDEEM] %d pasadas fallidas relayer — cambiando a on-chain (cooldown %ds)",
-                REDEEM_FAILURES_BEFORE_ONCHAIN, REDEEM_ONCHAIN_COOLDOWN_SECONDS,
-            )
-            _alert(f"⚠️ [5m] Relayer falló {REDEEM_FAILURES_BEFORE_ONCHAIN} pasadas seguidas — redeem on-chain activado", "warn", "place_45_5m")
-    elif redeemed:
-        _relayer_consecutive_failures = 0
-
-    if redeemed:
-        log.info(" %s[Redeemed %d market(s)]%s", C.C, len(redeemed), C.X)
+    return done
 
 
 SUMMARY_SEP = "======================================================="
@@ -1359,15 +1590,9 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     pos_val    = sum(m["value"] for m in merged)
     total      = (usdc + pos_val) if usdc >= 0 else pos_val
 
-    _roi            = None
-    _baseline_total = None
     try:
-        from src.bot.balance_log import update_bot_balance, get_roi, get_bot_balance
+        from src.bot.balance_log import update_bot_balance
         update_bot_balance("place_45_5m", usdc if usdc >= 0 else None, total, len(positions))
-        _roi = get_roi(total)
-        _bb  = get_bot_balance("place_45_5m")
-        if _bb and _bb.get("baseline_total"):
-            _baseline_total = float(_bb["baseline_total"])
     except Exception:
         pass
 
@@ -1381,10 +1606,10 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
 
     # ── BALANCE ─────────────────────────────────────────────────────────────
     _sect("Balance")
-    usdc_str  = f"${usdc:,.2f}"  if usdc >= 0 else "—"
-    total_str = f"${total:,.2f}" if usdc >= 0 else f"~${total:,.2f}"
+    usdc_str  = format_usd(usdc) if usdc >= 0 else "—"
+    total_str = format_usd(total) if usdc >= 0 else "~" + format_usd(total)
     _bl(f"   {'USDC.e':<16} {C.Y}{usdc_str}{C.X}")
-    _bl(f"   {'Posiciones':<16} {C.Y}${pos_val:,.2f}{C.X}  ({n_mkts} mercados)")
+    _bl(f"   {'Posiciones':<16} {C.Y}{format_usd(pos_val)}{C.X}  ({n_mkts} mercados)")
     _bl(f"   {'─' * (_BOX_W - 4)}")
     _bl(f"   {'Total':<16} {C.Y}{total_str}{C.X}")
 
@@ -1399,12 +1624,11 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
         _sc  = C.G if _ses_pnl >= 0 else C.R
         _ss  = "+" if _ses_pnl >= 0 else ""
         _arr = "▲" if _ses_pnl >= 0 else "▼"
-        _bl(f"   {_arr} {'Esta sesión':<14} {_sc}{_ss}${_ses_pnl:.2f}  ({_ss}{_ses_pct:.1f}%){C.X}"
-            f"  inicio: ${_session_start_bal:.2f}")
+        _bl(f"   {_arr} {'Esta sesión':<14} {_sc}{format_usd(_ses_pnl, signed=True)}  ({_ss}{_ses_pct:.1f}%){C.X}"
+            f"  inicio: {format_usd(_session_start_bal)}")
     if gain_est > 0 or cost_est > 0:
         gc   = C.G if gain_est >= 0 else C.R
-        gs   = "+" if gain_est >= 0 else ""
-        _bl(f"   {'Est. redeems':<16} {gc}{gs}${gain_est:.2f}{C.X}")
+        _bl(f"   {'Est. redeems':<16} {gc}{format_usd(gain_est, signed=True)}{C.X}")
 
     # ── ACTIVIDAD ───────────────────────────────────────────────────────────
     _sect("Actividad")
@@ -1417,7 +1641,7 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
     o_col     = C.G if o_err == 0 else C.Y
     r_col     = C.C if r_err == 0 else C.Y
     bail_col  = C.G if bails == 0 else (C.Y if bails < 3 else C.R)
-    gain_s    = f"{'+' if gain_est >= 0 else ''}${gain_est:.2f}"
+    gain_s    = format_usd(gain_est, signed=True)
     gain_col  = C.G if gain_est > 0 else (C.X if gain_est == 0 else C.R)
     gain_lbl  = "Ganancia: " if gain_est >= 0 else "Pérdida:  "
     _bl(f"   Órdenes   {o_col}{o_ok:>3} ok  {o_err} err{C.X}   Bail-outs: {bail_col}{bails}{C.X}   One-side retry fail: {one_side}")
@@ -1447,7 +1671,8 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
                   n_entered, n_both, n_one, bails,
                   f"{fill_real:.3f}" if fill_real is not None else "N/A")
         # Sanity: avisar si fill real se aleja mucho del modelo (cambio de régimen o bug)
-        if fill_real is not None and n_resolved >= 3:
+        # Avisos solo con muestra suficiente (evitar ruido: 4 resueltos → 50% puede ser casual)
+        if fill_real is not None and n_resolved >= 12:
             if fill_real < 0.60:
                 log.warning(
                     "[FILL] Fill real %.0f%% muy por debajo del modelo %.0f%% — revisar mercados o recalibrar.",
@@ -1467,14 +1692,15 @@ def _log_session_summary(wallet_address: str = "", positions: list | None = None
                     "info", "place_45_5m",
                 )
 
-    # ── POSICIONES ABIERTAS ─────────────────────────────────────────────────
+    # ── POSICIONES ABIERTAS (shares, inversión, valor actual) ─────────────────
     if merged:
         _sect("Posiciones abiertas")
-        _bl(f"   {C.B}{'Mercado':<18}  {'Shares':>6}  {'Valor':>8}{C.X}")
-        _bl(f"   {'─' * 18}  {'─' * 6}  {'─' * 8}")
+        _bl(f"   {C.B}{'Mercado':<14}  {'Shares':>6}  {'Inversión':>10}  {'Valor':>10}{C.X}")
+        _bl(f"   {'─' * 14}  {'─' * 6}  {'─' * 10}  {'─' * 10}")
         for m in merged[:8]:
             slot = _short_market_title(m["title"])
-            _bl(f"   {C.Y}{slot:<18}{C.X}  {m['shares']:>6.0f}  ${m['value']:>7.2f}")
+            inv = m["shares"] * PRICE
+            _bl(f"   {C.Y}{slot:<14}{C.X}  {m['shares']:>6.0f}  {format_usd(inv):>10}  {format_usd(m['value']):>10}")
 
     # ── ERRORES NUEVOS (agrupados, sin spam) ────────────────────────────────
     all_errors  = SESSION_STATS.get("errors", [])
@@ -1534,6 +1760,8 @@ async def run():
         log.info(" %sAuto-redeem %son%s (relayer gasless)\n", C.B, C.C, C.X)
     else:
         log.info(" %sAuto-redeem %soff%s (no builder creds)\n", C.B, C.Y, C.X)
+    if HOURLY_ONCHAIN_SWEEP:
+        log.info(" %sBarrido on-chain horario activo (:%02d UTC).%s", C.B, HOURLY_SWEEP_MINUTE, C.X)
     _start_redeem_r_listener()
     if sys.stdin.isatty():
         log.info(" %sConsola: pulsa **r** para Redeem all.%s\n", C.Y, C.X)
@@ -1546,7 +1774,7 @@ async def run():
     if clob_bal >= 0 and clob_allow >= 0:
         _session_start_bal = clob_bal
         _write_session_data(clob_bal)
-        log.info("Balance for orders (CLOB): $%.2f | Allowance: $%.2f", clob_bal, clob_allow)
+        log.info("Balance for orders (CLOB): %s | Allowance: %s", format_usd(clob_bal), format_usd(clob_allow))
         if KELLY_ENABLED and clob_bal > 0:
             # Recalcular Kelly con el balance CLOB real (no MetaMask que puede ser $0
             # si todo el capital está depositado en el exchange).
@@ -1561,15 +1789,19 @@ async def run():
             log.info(" Stop-loss sesión  : %.0f%% — no nuevas entradas si balance cae tanto (solo redeems/bails)", SESSION_STOP_LOSS_PCT)
         recommended = BUDGET_PER_MARKET
         _auto_approve_enabled = _CONFIG_AUTO_APPROVE
-        if clob_allow == 0.0 and _auto_approve_enabled:
-            log.warning("%s[AUTO-APPROVE] Allowance=0, intentando auto-aprobación on-chain...%s", C.Y, C.X)
+        # Ejecutar auto-approve si falta USDC allowance O si falta CTF (necesario para SELL/bail-out)
+        _need_approve = clob_allow == 0.0 or (wallet_address and not check_ctf_allowance(wallet_address))
+        if _need_approve and _auto_approve_enabled:
+            if clob_allow == 0.0:
+                log.warning("%s[AUTO-APPROVE] Allowance=0, intentando auto-aprobación on-chain...%s", C.Y, C.X)
+            else:
+                log.warning("%s[AUTO-APPROVE] CTF no aprobado, intentando setApprovalForAll on-chain...%s", C.Y, C.X)
             try:
                 from src.utils.auto_approve import ensure_allowances
                 _pk = _get_private_key()
                 _ok = await ensure_allowances(_pk, log)
                 if _ok:
                     clob_bal, clob_allow = await get_collateral_balance_allowance(client, force=True)
-                    # La API CLOB devuelve "0" cuando el allowance on-chain es max_uint256 (ilimitado).
                     _allow_disp = "∞ (max)" if clob_allow == 0.0 else f"${clob_allow:.2f}"
                     log.info("%s[AUTO-APPROVE] ✓ Allowances on-chain OK (%s) — listo para operar%s",
                              C.G, _allow_disp, C.X)
@@ -1689,12 +1921,24 @@ async def run():
                 "dn_token":    _scan_m["dn_token"],
                 "title":       _scan_m.get("title", ""),
                 "condition_id": _scan_m.get("conditionId", ""),
+                "we_entered":  False,  # escaneo inicial: no sabemos si entramos; no clasificar FILL
             }
             placed_markets.add(_scan_t)
     log.info("%sFound %d 5m market(s) to track (redemption).%s\n", C.B, len(past_markets), C.X)
 
+    # Iniciar WS con tokens de past_markets para tener precios desde el arranque (posiciones sesión anterior, etc.)
+    _init_tokens: list[str] = []
+    for _pm_info in past_markets.values():
+        if _pm_info.get("up_token"):
+            _init_tokens.append(_pm_info["up_token"])
+        if _pm_info.get("dn_token"):
+            _init_tokens.append(_pm_info["dn_token"])
+    if _init_tokens:
+        await ws_feed.start(_init_tokens)
+
     last_ws_prices = {}
     last_redeem_ts = 0.0
+    last_hour_onchain_sweep: int | None = None  # UTC hour del último barrido on-chain horario
     clob_bal = -1.0  # balance CLOB; se actualiza cada 80 ciclos o al revisar órdenes
     try:
         _bal, _ = await get_collateral_balance_allowance(client, force=True)
@@ -1730,9 +1974,9 @@ async def run():
         placed_markets = {ts for ts in placed_markets if ts > _cutoff_now}
         last_ws_prices = {ts: v for ts, v in last_ws_prices.items() if ts > _cutoff_now}
 
-        # Limpiar tokens obsoletos del WS para evitar memory leak progresivo.
-        # Sin cleanup, el feed acumula 60+ tokens/hora (2 por mercado × 5m windows).
-        # Se llama cada 80 ciclos (~20s) para no bloquear el ciclo en condiciones normales.
+        # Limpiar tokens obsoletos del WS y suscribir a tokens de past_markets para que
+        # last_ws_prices se llene (evita "mercados redeem sin precios WS" con posiciones de sesión anterior).
+        # Se llama cada 80 ciclos (~20s) para no bloquear el ciclo.
         if loop_count % 80 == 0:
             _active_tokens: list[str] = []
             for _pm_info in past_markets.values():
@@ -1741,6 +1985,8 @@ async def run():
                 if _pm_info.get("dn_token"):
                     _active_tokens.append(_pm_info["dn_token"])
             ws_feed.cleanup_tokens(_active_tokens)
+            if _active_tokens and ws_feed.is_connected:
+                await ws_feed.subscribe(_active_tokens)
 
         timestamps = next_market_timestamps(now)
         # Parada segura: no abrir nuevos mercados; solo redeems/bails en el resto del ciclo
@@ -1783,6 +2029,7 @@ async def run():
                     "redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
                     "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
                     "up_bal": -1, "dn_bal": -1,
+                    "we_entered": True,  # tenemos posición → clasificar FILL (PAR COMPLETO / SINGLE LEG)
                 }
                 log.debug(" Ya hay posición en %s (UP=%.1f DN=%.1f) — skipping", slug, up_bal, dn_bal)
                 continue
@@ -1814,6 +2061,7 @@ async def run():
                         "redeemed": False, "up_token": mkt["up_token"], "dn_token": mkt["dn_token"],
                         "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
                         "up_bal": -1, "dn_bal": -1,
+                        "we_entered": True,
                     }
                     log.debug(" Órdenes vivas en %s (%d) — skipping", slug, len(existing))
                     continue
@@ -1941,6 +2189,7 @@ async def run():
                 "title": mkt.get("title", ""), "condition_id": mkt.get("conditionId", ""),
                 "btc_open_price": _btc_open,
                 "up_bal": -1, "dn_bal": -1,
+                "we_entered": True,
             }
             # Invalidar cachés: balance de tokens y lista de órdenes cambian tras colocar
             _live_orders_cache_ts = 0.0
@@ -1951,7 +2200,12 @@ async def run():
                          _btc_open, BAIL_BTC_PCT)
 
         try:
-            await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
+            bail_done = await check_bail_out(client, ws_feed, past_markets, btc_feed=btc_feed)
+            if bail_done:
+                clob_bal, _ = await get_collateral_balance_allowance(client, force=True)
+                if clob_bal >= 0:
+                    _update_kelly_from_balance(clob_bal)
+                    log.debug("[Kelly] Recalculado tras bail: budget=$%.2f reserve=$%.2f", BUDGET_PER_MARKET, MIN_WALLET_RESERVE)
         except Exception as _bail_err:
             log.debug("[check_bail_out] error: %s", _bail_err)
             _stat_error({"type": "check_bail_out", "error": str(_bail_err)[:150]})
@@ -1977,6 +2231,26 @@ async def run():
             clob_bal, _ = await get_collateral_balance_allowance(client, force=True)
             if clob_bal >= 0:
                 _update_kelly_from_balance(clob_bal)
+
+        # Barrido on-chain cada hora (Data API redeemable → on-chain; evita dejar dinero colgado)
+        if HOURLY_ONCHAIN_SWEEP and (WALLET_ADDRESS or "").strip():
+            _utc = datetime.utcnow()
+            _hour, _min = _utc.hour, _utc.minute
+            if _min == HOURLY_SWEEP_MINUTE and _hour != last_hour_onchain_sweep:
+                last_hour_onchain_sweep = _hour
+                if _redeem_lock is not None:
+                    await _redeem_lock.acquire()
+                try:
+                    log.info(" %s[REDEEM]%s Barrido on-chain horario (:%02d)...", C.C, C.X, HOURLY_SWEEP_MINUTE)
+                    _n = await _run_onchain_sweep_only(client, (WALLET_ADDRESS or "").strip(), past_markets)
+                    if _n > 0:
+                        log.info(" %s[Redeemed %d market(s) barrido horario]%s", C.C, _n, C.X)
+                        clob_bal, _ = await get_collateral_balance_allowance(client, force=True)
+                        if clob_bal >= 0:
+                            _update_kelly_from_balance(clob_bal)
+                finally:
+                    if _redeem_lock is not None and _redeem_lock.locked():
+                        _redeem_lock.release()
 
         # Parada segura: cuando todos los mercados están redeemed o bailed, notificar y salir
         if _graceful_stop and past_markets:
@@ -2065,7 +2339,8 @@ async def run():
                 fetch_positions(wallet_address),
                 get_collateral_balance_allowance(client, force=True),
             )
-            _log_session_summary(wallet_address, positions, loop_count, 0)
+            _next_redeem = max(0, (REDEEM_INTERVAL or 0) - (time.time() - last_redeem_ts))
+            _log_session_summary(wallet_address, positions, loop_count, _next_redeem)
             if clob_now >= 0:
                 clob_bal = clob_now  # type: ignore[assignment]
                 _update_kelly_from_balance(clob_bal)
