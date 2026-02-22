@@ -141,6 +141,14 @@ Solo si usas copy_trader:
 - Si sale bajo, suele ser por **muchos single leg**: solo llenó UP o solo DN (liquidez/timing). No es un bug del contador.
 - Puedes bajar `PLACE_45_5M_P_BOTH_FILL_MODEL` para que Kelly no asuma tanto fill, o revisar horario/liquidez.
 
+**Si fill real ≤ 40%** (reducir exposición; E[ROI] por trade será negativo):
+| Variable | Valor recomendado |
+|----------|-------------------|
+| `PLACE_45_5M_P_BOTH_FILL_MODEL` | `0.40` |
+| `PLACE_45_5M_KELLY_FRACTION` | `0.04` (4%) |
+| `PLACE_45_5M_MAX_MARKETS` | `2` |
+Opcional: pausar el bot hasta que el fill suba (ej. horario con más liquidez).
+
 ---
 
 ## Resumen rápido “mismo que oficial”

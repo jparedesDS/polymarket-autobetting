@@ -34,6 +34,7 @@ from src.config import (
     PROJECT_ROOT,
     LOG_DIR,
     DATA_DIR,
+    PLACE_45_5M_P_BOTH_FILL_MODEL,
     PLACE_45_5M_KELLY_FRACTION,
     PLACE_45_5M_MAX_MARKETS,
     PLACE_45_5M_BAIL_PRICE,
@@ -126,6 +127,59 @@ PAUSE_PLACE_45_FILE = DATA_DIR / "pause_place_45.txt"
 PAUSE_PLACE_45_5M_FILE = DATA_DIR / "pause_place_45_5m.txt"
 GRACEFUL_STOP_5M_FILE = DATA_DIR / "place_45_5m_graceful_stop.txt"
 PAUSE_COPY_TRADER_FILE = DATA_DIR / "pause_copy_trader.txt"
+ENV_FILE = Path(PROJECT_ROOT) / ".env"
+
+# Presets 5m: fill bajo (≤40%) vs normal (para botones Telegram)
+_5M_PRESET_LOW = {
+    "PLACE_45_5M_P_BOTH_FILL_MODEL": "0.40",
+    "PLACE_45_5M_KELLY_FRACTION": "0.04",
+    "PLACE_45_5M_MAX_MARKETS": "2",
+}
+_5M_PRESET_NORMAL = {
+    "PLACE_45_5M_P_BOTH_FILL_MODEL": "0.76",
+    "PLACE_45_5M_KELLY_FRACTION": "0.10",
+    "PLACE_45_5M_MAX_MARKETS": "4",
+}
+
+
+def _update_env_5m_fill_preset(preset: str) -> tuple[bool, str]:
+    """Aplica preset 'low' o 'normal' en .env (P_BOTH_FILL_MODEL, KELLY_FRACTION, MAX_MARKETS). Devuelve (ok, mensaje)."""
+    if preset == "low":
+        values = _5M_PRESET_LOW
+        label = "Fill ≤40% (conservador)"
+    elif preset == "normal":
+        values = _5M_PRESET_NORMAL
+        label = "Fill normal"
+    else:
+        return False, "Preset desconocido."
+    try:
+        path = ENV_FILE
+        if not path.exists():
+            return False, ".env no encontrado."
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        keys_done = set()
+        new_lines = []
+        for line in lines:
+            new_line = None
+            for key, val in values.items():
+                if line.strip().startswith(key + "="):
+                    new_lines.append(f"{key}={val}")
+                    keys_done.add(key)
+                    new_line = True
+                    break
+            if new_line is None:
+                new_lines.append(line)
+        for key in values:
+            if key not in keys_done:
+                new_lines.append(f"{key}={values[key]}")
+        path.write_text("\n".join(new_lines) + ("\n" if text.endswith("\n") else ""), encoding="utf-8")
+        return True, f"Config aplicada: {label}. Reinicia el bot 5m para que cargue los nuevos valores."
+    except Exception as e:
+        log.exception("update_env_5m_preset")
+        return False, str(e)
+
+
 # ROI 24h baseline (resets daily at 00:00 Madrid)
 ROI_BASELINE_FILE = DATA_DIR / "roi_baseline_24h.json"
 # ROI general baseline: leído de data/roi_baseline.json (editable manualmente)
@@ -834,12 +888,18 @@ def get_place_45_params() -> str:
 
 
 def get_place_45_5m_params() -> str:
-    """Parámetros actuales de place_45_5m (BTC 5m) desde config común."""
+    """Parámetros actuales de place_45_5m (BTC 5m); P_BOTH_FILL, Kelly y Max mercados desde .env para reflejar presets."""
+    def e(k: str, default: str) -> str:
+        return os.getenv(k, default)
+    p_fill = e("PLACE_45_5M_P_BOTH_FILL_MODEL", str(PLACE_45_5M_P_BOTH_FILL_MODEL))
+    kelly = e("PLACE_45_5M_KELLY_FRACTION", str(PLACE_45_5M_KELLY_FRACTION))
+    max_m = e("PLACE_45_5M_MAX_MARKETS", str(PLACE_45_5M_MAX_MARKETS))
     lines = [
         "🤖 place_45_5m  —  BTC 5 min  ⚙️",
         "",
-        f"💰 Kelly fraction : {PLACE_45_5M_KELLY_FRACTION}",
-        f"📈 Max mercados   : {PLACE_45_5M_MAX_MARKETS}",
+        f"📊 P both fill    : {p_fill}",
+        f"💰 Kelly fraction : {kelly}",
+        f"📈 Max mercados   : {max_m}",
         "🎯 Precio entrada : 0.45",
         f"🛡 Bail price     : {PLACE_45_5M_BAIL_PRICE}",
         f"📡 Bail BTC %     : {PLACE_45_5M_BAIL_BTC_PCT} %",
@@ -848,7 +908,7 @@ def get_place_45_5m_params() -> str:
         f"⏱ Loop interval  : {PLACE_45_5M_LOOP_INTERVAL_SECONDS} s",
         f"✅ Auto-approve   : {str(PLACE_45_5M_AUTO_APPROVE).lower()}",
         "",
-        "_Config: src.config (PLACE_45_5M_* en .env)_",
+        "_Config: PLACE_45_5M_* en .env. Usa los botones para preset Fill ≤40% o normal._",
     ]
     return "\n".join(lines)
 
@@ -1039,6 +1099,10 @@ def bot_5m_keyboard():
     ])
     rows.append([InlineKeyboardButton("🛑 Parada segura", callback_data="graceful_stop_5m")])
     rows.append([InlineKeyboardButton("⚙️ Parámetros", callback_data="params_5m")])
+    rows.append([
+        InlineKeyboardButton("📉 Fill ≤40%", callback_data="config_5m_fill_low"),
+        InlineKeyboardButton("📈 Fill normal", callback_data="config_5m_fill_normal"),
+    ])
     rows.append([InlineKeyboardButton(f"{E['back']} Bots", callback_data="bots")])
     return InlineKeyboardMarkup(rows)
 
@@ -1409,6 +1473,38 @@ async def button(update, context):
         return
     if data == "params_5m":
         await query.edit_message_text(text=get_place_45_5m_params(), reply_markup=bot_5m_keyboard(), parse_mode=None)
+        return
+
+    # ── Presets 5m (Fill ≤40% / Fill normal) ───────────────────────────────────
+    if data == "config_5m_fill_low":
+        await query.answer()
+        ok, msg = _update_env_5m_fill_preset("low")
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(ENV_FILE)
+        except Exception:
+            pass
+        icon = E["check"] if ok else E["warn"]
+        await query.edit_message_text(
+            text=f"{icon} {msg}\n\n{get_place_45_5m_params()}",
+            reply_markup=bot_5m_keyboard(),
+            parse_mode=None,
+        )
+        return
+    if data == "config_5m_fill_normal":
+        await query.answer()
+        ok, msg = _update_env_5m_fill_preset("normal")
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(ENV_FILE)
+        except Exception:
+            pass
+        icon = E["check"] if ok else E["warn"]
+        await query.edit_message_text(
+            text=f"{icon} {msg}\n\n{get_place_45_5m_params()}",
+            reply_markup=bot_5m_keyboard(),
+            parse_mode=None,
+        )
         return
 
     # ── Start ────────────────────────────────────────────────────────────────
