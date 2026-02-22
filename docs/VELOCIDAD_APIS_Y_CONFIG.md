@@ -38,6 +38,22 @@ Resumen de todas las llamadas, intervalos y timeouts que afectan a la velocidad.
 
 ---
 
+## arb_bot (arbitraje YES+NO)
+
+| Config / Llamada | Actual | Máxima velocidad | Notas |
+|------------------|--------|------------------|--------|
+| **ARB_SCAN_INTERVAL_SECONDS** | 10 (env, min 5) | **5** | Ciclo cada 5 s; ventanas de arb suelen ser 2–15 s (doc/artículos). |
+| **Gamma** | Cliente HTTP **persistente** (reutilizado) | Ya óptimo | `fetch_markets(..., http_client=gamma_client)` evita abrir/cerrar conexión cada ciclo. |
+| **CLOB orderbooks** | Paralelo por mercado (`asyncio.gather`) | Ya óptimo | Un thread por mercado. |
+| **Ejecución** | **post_orders** (batch de 2) | Ya óptimo | Una sola petición para YES + NO; doc Polymarket hasta 15 órdenes por request. |
+| **Opciones/fee** | tick_size, neg_risk, fee_rate en **paralelo** (2 tokens) | Ya óptimo | `asyncio.gather(_get_options_and_fee yes, _get_options_and_fee no)`. |
+| **ARB_COOLDOWN_SECONDS** | 60 | 0–30 | Evita re-ejecutar el mismo mercado; bajar si quieres más agresividad. |
+| **ARB_GAMMA_HTTP_TIMEOUT** | 15 | 10 | Fallo más rápido si Gamma va lento. |
+
+Referencias: [docs.polymarket.com](https://docs.polymarket.com) (CLOB create order, batch), artículos PolyCue/PolyTrack sobre arbitraje (ventanas 2–15 s, velocidad crítica).
+
+---
+
 ## WebSocket (ws_book_feed.py)
 
 | Config | Actual | Máxima velocidad | Notas |

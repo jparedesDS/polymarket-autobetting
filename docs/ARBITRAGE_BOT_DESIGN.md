@@ -25,12 +25,13 @@ Capturar **arbitraje intra-market** en Polymarket: cuando en un mercado binario 
 
 ---
 
-## Fase 2 — Ejecución (cuando el monitor sea estable)
+## Fase 2 — Ejecución (implementada)
 
-1. **Tamaño:** Por oportunidad, tamaño máximo por trade (ej. ARB_MAX_USD_PER_TRADE) y límite por liquidez en el book.
-2. **Órdenes:** CLOB place order (limit) para token YES y token NO, de forma que el coste total sea < 1 por share. Reutilizar credenciales del proyecto (POLYMARKET_*); cliente CLOB nuevo en `arb_bot.py` (no importar desde place_45_5m).
-3. **Riesgo:** ARB_MAX_PCT_CAPITAL_PER_TRADE (ej. <1%). Stop si drawdown diario > ARB_STOP_LOSS_PCT.
-4. **Logging:** Mismo estilo que 5m (logs a archivo + consola), en archivo distinto (ej. `logs/arb_bot_YYYYMMDD.log`).
+1. **Tamaño:** Por oportunidad, entre `ARB_MIN_USD_PER_TRADE` y `ARB_MAX_USD_PER_TRADE`, limitado por liquidez en el primer nivel del book. Shares = min(liquidez, MAX_USD / (ask_yes + ask_no)), mínimo 1 share.
+2. **Órdenes:** CLOB `create_order` + `post_orders` (batch de 2: YES y NO) con GTD. Opciones por token: `get_tick_size`, `get_neg_risk`, `get_fee_rate_bps` (en paralelo). Precio redondeado al tick del mercado.
+3. **Velocidad:** Cliente HTTP persistente para Gamma; `post_orders` para enviar ambas piernas en una sola petición; cooldown por mercado (`ARB_COOLDOWN_SECONDS`) para no re-ejecutar el mismo mercado en N segundos.
+4. **Riesgo:** Leg risk si una pierna se llena y la otra no; se registra en log. Cooldown reduce doble ejecución.
+5. **Logging:** Mismo estilo que 5m (logs a archivo + consola), en `logs/arb_bot_YYYYMMDD.log`.
 
 ---
 
@@ -42,9 +43,13 @@ Capturar **arbitraje intra-market** en Polymarket: cuando en un mercado binario 
 | ARB_FEE_ESTIMATE | Fee estimado (ej. Polygon + CLOB) | 0.01 |
 | ARB_SCAN_INTERVAL_SECONDS | Segundos entre escaneos | 10 |
 | ARB_MAX_MARKETS_PER_SCAN | Máximo mercados a escanear por ciclo | 50 |
-| ARB_MAX_USD_PER_TRADE | (Fase 2) Máximo USD por operación de arbitraje | 50 |
-| ARB_ENABLE_EXECUTION | (Fase 2) true = colocar órdenes; false = solo log | false |
-| ARB_EXCLUDE_BITCOIN | Excluir mercados Bitcoin/crypto (5m up-down, etc.) del escaneo | true |
+| ARB_MAX_USD_PER_TRADE | Máximo USD por operación de arbitraje | 50 |
+| ARB_MIN_USD_PER_TRADE | Mínimo USD por operación (no ejecutar si coste < este) | 5 |
+| ARB_ENABLE_EXECUTION | true = colocar órdenes; false = solo log | false |
+| ARB_ORDER_EXPIRATION_SECONDS | Validez GTD de las órdenes (now + 60 + este valor) | 120 |
+| ARB_COOLDOWN_SECONDS | No volver a ejecutar el mismo mercado antes de N s | 60 |
+| ARB_ONLY_BUY_BOTH | Si true, solo oportunidades BUY BOTH (sum < 1) | false |
+| ARB_EXCLUDE_BITCOIN | Excluir mercados Bitcoin/crypto del escaneo | true |
 | ARB_TOPICS | (Opcional) Filtrar por tema: politics,sports,crypto,weather | (vacío = todos) |
 
 ---
@@ -72,5 +77,5 @@ Capturar **arbitraje intra-market** en Polymarket: cuando en un mercado binario 
 - [x] arb_bot.py: fetcher Gamma (lista mercados binarios vía /markets)
 - [x] arb_bot.py: fetcher CLOB (orderbook por token con py_clob_client)
 - [x] arb_bot.py: detección YES+NO, umbral + fees, log oportunidades
-- [ ] (Fase 2) Ejecución con límite de tamaño y riesgo
+- [x] (Fase 2) Ejecución BUY BOTH con límite de tamaño, tick_size/neg_risk/fee, post_orders batch
 - [x] Ejecución: `python scripts/bots/arb_bot.py` (o `--once` para un solo ciclo)

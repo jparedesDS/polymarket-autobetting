@@ -51,19 +51,27 @@ def _env_float_5m(key_5m: str, key_15m: str, default: float) -> float:
 
 # Presupuesto y mercados: 0 = Kelly (respeta backtest/Monte Carlo); >0 = apuesta fija por mercado (ej. 12)
 PLACE_45_5M_MAX_BUDGET_PER_MARKET = _env_float("PLACE_45_5M_MAX_BUDGET_PER_MARKET", 0.0)
+# Máximo de mercados 5m con posición a la vez. 2 = 4 apuestas (UP+DN por mercado). Reduce exposición y cola de redeems.
 PLACE_45_5M_MAX_MARKETS = max(1, _env_int("PLACE_45_5M_MAX_MARKETS", 2))
+# Shares por lado (UP y DN). Si >0 fija apuesta: 15 → 15+15 @ 0.45 = $13.50/mercado; 0 = derivar de budget/Kelly
+PLACE_45_5M_SHARES_PER_SIDE = max(0, _env_int("PLACE_45_5M_SHARES_PER_SIDE", 15))
 
-# Kelly (0.11 = backtest 5m fill 70% bail 0.68 → P95 DD < 20%; 4 mercados = 44% exposición)
+# Kelly: modo conservador = fraction más bajo (0.08). Budget = balance × fraction; Monte Carlo usa P_BOTH_FILL y BAIL.
 PLACE_45_5M_KELLY_ENABLED = _env_bool("PLACE_45_5M_KELLY_ENABLED", True)
-PLACE_45_5M_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_5M_KELLY_FRACTION", 0.11)))
+PLACE_45_5M_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_5M_KELLY_FRACTION", 0.08)))
 
 # Bail y fill
 PLACE_45_5M_BAIL_PRICE = max(0.51, min(0.95, _env_float_5m("PLACE_45_5M_BAIL_PRICE", "PLACE_45_BAIL_PRICE", 0.68)))
 PLACE_45_5M_TAKER_FEE_AT_BAIL = max(0.0, min(0.05, _env_float("PLACE_45_5M_TAKER_FEE_AT_BAIL", 0.011)))
 PLACE_45_5M_BAIL_BTC_PCT = _env_float_5m("PLACE_45_5M_BAIL_BTC_PCT", "PLACE_45_BAIL_BTC_PCT", 0.35)
-PLACE_45_5M_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_5M_P_BOTH_FILL_MODEL", 0.70)))
+# Probabilidad modelo de que llenen ambas patas (UP+DN). Modo conservador: 0.65. Kelly y Monte Carlo usan este valor.
+PLACE_45_5M_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_5M_P_BOTH_FILL_MODEL", 0.65)))
 PLACE_45_5M_SESSION_STOP_LOSS_PCT = _env_float("PLACE_45_5M_SESSION_STOP_LOSS_PCT", 0.0)
 PLACE_45_5M_MIN_BAIL_BID = max(0.0, _env_float_5m("PLACE_45_5M_MIN_BAIL_BID", "PLACE_45_MIN_BAIL_BID", 0.04))
+# One-leg take-profit: vender one-leg si bid >= este valor (ej. 0.46 = ~2% profit). 0 = desactivado.
+PLACE_45_5M_ONE_LEG_PROFIT_MIN_BID = max(0.0, min(0.99, _env_float("PLACE_45_5M_ONE_LEG_PROFIT_MIN_BID", 0.46)))
+# Segundos desde entrada antes de considerar one-leg profit (evita falsos positivos: UP llenó, DN aún en orden LIVE).
+PLACE_45_5M_ONE_LEG_MIN_AGE_SECONDS = max(0, min(300, _env_int("PLACE_45_5M_ONE_LEG_MIN_AGE_SECONDS", 60)))
 
 # Ventana de mercados 5m a rastrear (segundos hacia atrás). 7200 = 2h = 24 mercados = 48 tokens WS.
 # Reducir (ej. 3600 = 1h → 24 tokens) si quieres menos suscripciones WS; asegura poder redeem posiciones antiguas.
@@ -79,7 +87,14 @@ PLACE_45_5M_LOOP_INTERVAL_SECONDS = max(0.25, _env_float("PLACE_45_5M_LOOP_INTER
 # Intervalo extra de chequeo bail (s). >0 = segundo check N s después del primero → vende más rápido. 0 = solo un check por ciclo.
 PLACE_45_5M_BAIL_CHECK_INTERVAL_SECONDS = max(0.0, min(2.5, _env_float("PLACE_45_5M_BAIL_CHECK_INTERVAL_SECONDS", 1.0)))
 # Delay entre colocar UP y DOWN (segundos). >0 = secuencial para reducir single-leg; 0 = paralelo (como antes).
-PLACE_45_5M_ORDER_SIDES_DELAY_SECONDS = max(0.0, _env_float("PLACE_45_5M_ORDER_SIDES_DELAY_SECONDS", 1.5))
+PLACE_45_5M_ORDER_SIDES_DELAY_SECONDS = max(0.0, _env_float("PLACE_45_5M_ORDER_SIDES_DELAY_SECONDS", 2.0))
+# Ventana de entrada (s): intentar colocar cuando "Starts in" <= este valor. 300 = inmediato (hasta 5 min antes; entra en cuanto el mercado está en escaneo).
+PLACE_45_5M_ENTRY_WINDOW_SECONDS = max(60, min(600, _env_int("PLACE_45_5M_ENTRY_WINDOW_SECONDS", 300)))
+# Si True, no intentar entrar en el primer slot de la lista (el que ya está en curso). Solo entrar en el siguiente y posteriores.
+PLACE_45_5M_SKIP_FIRST_MARKET = _env_bool("PLACE_45_5M_SKIP_FIRST_MARKET", True)
+# Filtro volatilidad CEX (Polymarket Bitcoin 5m): no entrar si BTC se movió más de este % en la ventana. 0 = desactivado.
+PLACE_45_5M_VOLATILITY_FILTER_PCT = max(0.0, min(5.0, _env_float("PLACE_45_5M_VOLATILITY_FILTER_PCT", 0.5)))
+PLACE_45_5M_VOLATILITY_WINDOW_SECONDS = max(30, min(300, _env_int("PLACE_45_5M_VOLATILITY_WINDOW_SECONDS", 120)))
 PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL = max(1.0, min(10.0, _env_float("PLACE_45_5M_REDEEM_STATUS_POLL_INTERVAL", 2.0)))
 PLACE_45_5M_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("PLACE_45_5M_GAMMA_HTTP_TIMEOUT", 10)))
 
@@ -96,20 +111,26 @@ PLACE_45_5M_HOURLY_SWEEP_MINUTE = max(0, min(59, _env_int("PLACE_45_5M_HOURLY_SW
 
 # Reserva y auto-approve
 PLACE_45_5M_MIN_WALLET_RESERVE = max(1.0, min(1000.0, _env_float("PLACE_45_5M_MIN_WALLET_RESERVE", 10.0)))
+# Margen mínimo (USD) sobre BUDGET_PER_MARKET para permitir una entrada: (clob_bal - reserva) >= BUDGET_PER_MARKET + esto.
+PLACE_45_5M_MIN_CASH_BUFFER = max(0.0, min(50.0, _env_float("PLACE_45_5M_MIN_CASH_BUFFER", 5.0)))
 PLACE_45_5M_AUTO_APPROVE = _env_bool("PLACE_45_5M_AUTO_APPROVE", True)
+# Intervalo (segundos) para ejecutar approve_allowance automáticamente (USDC + CTF). 0 = desactivado. Ej: 3600 = cada hora.
+PLACE_45_5M_APPROVAL_CHECK_INTERVAL_SECONDS = max(0, _env_int("PLACE_45_5M_APPROVAL_CHECK_INTERVAL_SECONDS", 3600))
 # Desviación por fee: reducir limit price en este % para que coste efectivo (post-fee) ≈ PRICE. 0 = desactivado. Ej: 0.015 = 1.5%.
 PLACE_45_5M_FEE_ADJUST_PCT = max(0.0, min(0.05, _env_float("PLACE_45_5M_FEE_ADJUST_PCT", 0.0)))
+# Filtro volatilidad BTC (Polymarket Bitcoin 5m): no entrar si BTC se movió >X% en los últimos N s. 0 = desactivado.
+PLACE_45_5M_VOLATILITY_FILTER_PCT = max(0.0, min(5.0, _env_float("PLACE_45_5M_VOLATILITY_FILTER_PCT", 0.5)))
+PLACE_45_5M_VOLATILITY_WINDOW_SECONDS = max(30, min(300, _env_int("PLACE_45_5M_VOLATILITY_WINDOW_SECONDS", 120)))
 
-# --- place_45 (15m): mismas claves que 5m, prefijo PLACE_45_ ---
-# Así place_45 y place_45_5m comparten lógica; backtest_kelly usa --interval 15m/5m.
+# --- place_45 (15m): modo conservador Kelly + Monte Carlo (fill 0.65), mismas claves que 5m ---
 PLACE_45_MAX_BUDGET_PER_MARKET = _env_float("PLACE_45_MAX_BUDGET_PER_MARKET", 0.0)
 PLACE_45_MAX_MARKETS = max(1, _env_int("PLACE_45_MAX_MARKETS", 2))
 PLACE_45_KELLY_ENABLED = _env_bool("PLACE_45_KELLY_ENABLED", True)
-PLACE_45_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_KELLY_FRACTION", 0.15)))
-PLACE_45_BAIL_PRICE = max(0.51, min(0.95, _env_float("PLACE_45_BAIL_PRICE", 0.70)))
+PLACE_45_KELLY_FRACTION = max(0.01, min(0.50, _env_float("PLACE_45_KELLY_FRACTION", 0.10)))
+PLACE_45_BAIL_PRICE = max(0.51, min(0.95, _env_float("PLACE_45_BAIL_PRICE", 0.68)))
 PLACE_45_TAKER_FEE_AT_BAIL = max(0.0, min(0.05, _env_float("PLACE_45_TAKER_FEE_AT_BAIL", 0.011)))
 PLACE_45_BAIL_BTC_PCT = _env_float("PLACE_45_BAIL_BTC_PCT", 0.30)
-PLACE_45_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_P_BOTH_FILL_MODEL", 0.70)))
+PLACE_45_P_BOTH_FILL_MODEL = max(0.01, min(0.99, _env_float("PLACE_45_P_BOTH_FILL_MODEL", 0.65)))
 PLACE_45_SESSION_STOP_LOSS_PCT = _env_float("PLACE_45_SESSION_STOP_LOSS_PCT", 0.0)
 PLACE_45_MIN_BAIL_BID = max(0.0, _env_float("PLACE_45_MIN_BAIL_BID", 0.04))
 
@@ -139,10 +160,15 @@ ARB_THRESHOLD = max(0.005, min(0.10, _env_float("ARB_THRESHOLD", 0.02)))
 ARB_FEE_ESTIMATE = max(0.0, min(0.05, _env_float("ARB_FEE_ESTIMATE", 0.01)))
 ARB_SCAN_INTERVAL_SECONDS = max(5, min(120, _env_int("ARB_SCAN_INTERVAL_SECONDS", 10)))
 ARB_MAX_MARKETS_PER_SCAN = max(10, min(200, _env_int("ARB_MAX_MARKETS_PER_SCAN", 50)))
-ARB_MAX_USD_PER_TRADE = max(5.0, min(1000.0, _env_float("ARB_MAX_USD_PER_TRADE", 50.0)))
+ARB_MAX_USD_PER_TRADE = max(1.0, min(1000.0, _env_float("ARB_MAX_USD_PER_TRADE", 50.0)))
+ARB_MIN_USD_PER_TRADE = max(1.0, min(100.0, _env_float("ARB_MIN_USD_PER_TRADE", 5.0)))
 ARB_ENABLE_EXECUTION = _env_bool("ARB_ENABLE_EXECUTION", False)
 ARB_GAMMA_HTTP_TIMEOUT = max(5, min(30, _env_int("ARB_GAMMA_HTTP_TIMEOUT", 15)))
 ARB_CLOB_HTTP_TIMEOUT = max(5, min(30, _env_int("ARB_CLOB_HTTP_TIMEOUT", 10)))
+# Segundos de validez para órdenes GTD (now + 60 + este valor; doc Polymarket).
+ARB_ORDER_EXPIRATION_SECONDS = max(60, min(3600, _env_int("ARB_ORDER_EXPIRATION_SECONDS", 120)))
+# Cooldown por mercado: no volver a ejecutar el mismo mercado antes de N segundos.
+ARB_COOLDOWN_SECONDS = max(0, min(600, _env_int("ARB_COOLDOWN_SECONDS", 60)))
 # Solo registrar oportunidades "BUY BOTH" (sum < 1). Si false, también registra "SHORT PAR" (sum > 1).
 ARB_ONLY_BUY_BOTH = _env_bool("ARB_ONLY_BUY_BOTH", False)
 # Excluir mercados de Bitcoin/crypto (5m/15m up-down, etc.) del escaneo de arb_bot.

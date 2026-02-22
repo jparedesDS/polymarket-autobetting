@@ -32,6 +32,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,9 @@ class WSBtcPriceFeed:
         self._backoff_s = 1.0
         self._last_rtds_log_ts: dict[str, float] = {}  # throttle DEBUG a cada 30s por fuente
         self._rtds_log_interval_s = 30.0
+        # Historial (ts, price) Binance para filtro de volatilidad (últimos ~2 min)
+        self._binance_history: deque[tuple[float, float]] = deque(maxlen=2000)
+        self._history_max_age_s = 130.0
 
     # ------------------------------------------------------------------
     # API pública
@@ -119,6 +123,28 @@ class WSBtcPriceFeed:
         if pct is None:
             return None
         return pct > threshold_pct
+
+    def pct_move_over_last_seconds(self, seconds: float = 120.0, min_history_s: float = 45.0) -> Optional[float]:
+        """% de cambio del precio BTC (Binance) en los últimos `seconds` segundos.
+
+        Requiere al menos `min_history_s` de historial; si no hay datos, retorna None (no filtrar).
+        Útil para filtro de volatilidad: no entrar si |movimiento| > umbral.
+        """
+        now = time.time()
+        current = self._binance_price
+        if current is None or current <= 0:
+            return None
+        # Mantener solo puntos dentro de la ventana solicitada
+        while self._binance_history and self._binance_history[0][0] < now - seconds:
+            self._binance_history.popleft()
+        if not self._binance_history:
+            return None
+        oldest_ts, oldest_price = self._binance_history[0]
+        if oldest_ts > now - min_history_s:
+            return None
+        if oldest_price is None or oldest_price <= 0:
+            return None
+        return (current - oldest_price) / oldest_price * 100.0
 
     # ------------------------------------------------------------------
     # Ciclo de vida
@@ -247,6 +273,10 @@ class WSBtcPriceFeed:
             if symbol == BINANCE_SYMBOL:
                 self._binance_price = value
                 self._binance_ts = now
+                # Historial para pct_move_over_last_seconds (filtro volatilidad 5m)
+                while self._binance_history and self._binance_history[0][0] < now - self._history_max_age_s:
+                    self._binance_history.popleft()
+                self._binance_history.append((now, value))
                 if now - self._last_rtds_log_ts.get("binance", 0) >= self._rtds_log_interval_s:
                     self._last_rtds_log_ts["binance"] = now
                     logger.debug("RTDS Binance BTC=%.2f", value)

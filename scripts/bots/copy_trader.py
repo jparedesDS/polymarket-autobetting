@@ -219,6 +219,8 @@ COPY_PRICE_MIN = max(0.0, float(os.getenv("COPY_TRADER_PRICE_MIN", "0.05") or "0
 COPY_PRICE_MAX = min(1.0, float(os.getenv("COPY_TRADER_PRICE_MAX", "0.90") or "0.90"))
 # Si True, detecta y descarta trades de ambos lados del mismo mercado (patrón arbitrajista).
 COPY_SKIP_ARB_PATTERN = os.getenv("COPY_TRADER_SKIP_ARB_PATTERN", "true").strip().lower() in ("true", "1", "yes")
+# false = ejecución real (órdenes y redeem). true = solo log, no coloca órdenes.
+PREVIEW_MODE = os.getenv("COPY_TRADER_PREVIEW_MODE", "false").strip().lower() in ("true", "1", "yes")
 
 
 def _is_arb_pattern(trades: list) -> set[str]:
@@ -965,6 +967,10 @@ async def run():
     log.info(" %s[Informed Trader Filters] min_trade=$%.2f | max_age=%ds | max_slippage=%.0f%% | price=[%.2f,%.2f] | skip_arb=%s%s",
              C.B, COPY_MIN_TRADE_USD, COPY_MAX_AGE_SECONDS, COPY_MAX_SLIPPAGE * 100,
              COPY_PRICE_MIN, COPY_PRICE_MAX, COPY_SKIP_ARB_PATTERN, C.X)
+    if PREVIEW_MODE:
+        log.warning(" %sPREVIEW MODE: no se colocarán órdenes ni redeem (solo log). Para operar: COPY_TRADER_PREVIEW_MODE=false%s", C.Y, C.X)
+    else:
+        log.info(" %sLIVE: se colocarán órdenes BUY/SELL y redeem según configuración.%s", C.G, C.X)
 
     last_ts_by_user: dict[str, int] = {}
     last_redeem_ts = 0.0
@@ -993,10 +999,13 @@ async def run():
             if redeem_r_requested:
                 redeem_r_requested = False
                 if relayer and proxy:
-                    log.info(" %sRedeem all (tecla r)...%s", C.Y, C.X)
-                    await try_redeem_all(client, relayer, proxy)
+                    if PREVIEW_MODE:
+                        log.info(" %s[PREVIEW] Redeem all (tecla r) — no ejecutado%s", C.Y, C.X)
+                    else:
+                        log.info(" %sRedeem all (tecla r)...%s", C.Y, C.X)
+                        await try_redeem_all(client, relayer, proxy)
             # --- Redeem periódico ---
-            elif relayer and proxy and (float(now) - float(last_redeem_ts)) >= float(REDEEM_INTERVAL):
+            elif not PREVIEW_MODE and relayer and proxy and (float(now) - float(last_redeem_ts)) >= float(REDEEM_INTERVAL):
                 last_redeem_ts = now
                 await try_redeem_all(client, relayer, proxy)
 
@@ -1109,7 +1118,11 @@ async def run():
                         except (TypeError, ValueError):
                             pass
 
-                        ok = await asyncio.to_thread(place_buy, client, asset, usd_amt, slug, trader_price)
+                        if PREVIEW_MODE:
+                            log.info(" %s[PREVIEW] BUY %s ~$%.2f (no ejecutado)%s", C.Y, slug, usd_amt, C.X)
+                            ok = True
+                        else:
+                            ok = await asyncio.to_thread(place_buy, client, asset, usd_amt, slug, trader_price)
                         if ok:
                             available_usd -= usd_amt
                             # Actualizar mapa virtual para no superar MAX_POSITION en el mismo ciclo
@@ -1126,7 +1139,10 @@ async def run():
                                 break
                         if my_pos:
                             shares = float(my_pos.get("size") or 0)
-                            await asyncio.to_thread(sell_at_bid, client, asset, shares, slug)
+                            if PREVIEW_MODE:
+                                log.info(" %s[PREVIEW] SELL %s %.0f sh (no ejecutado)%s", C.Y, slug, shares, C.X)
+                            else:
+                                await asyncio.to_thread(sell_at_bid, client, asset, shares, slug)
 
             if loop_count > 0 and loop_count % 60 == 0:
                 positions = await fetch_positions(proxy) if proxy else []
