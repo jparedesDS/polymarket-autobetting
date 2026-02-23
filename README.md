@@ -15,6 +15,7 @@
 ### ✅ Configuración recomendada
 
 **Bot 5m** (`place_45_5m`) + **Telegram** — setup estable y recomendado. Kelly y bail calibrados con backtest Monte Carlo (fill 70%, P95 DD &lt; 20%).
+**No es un sistema perfecto: para funcionar al 100% sería necesario implementar un bot de Claude que mejore la toma de decisiones y la adaptación a escenarios no previstos.**
 
 ---
 
