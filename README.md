@@ -22,6 +22,10 @@
 
 **jparedesDS** — [GitHub](https://github.com/jparedesDS). *Si compartes o adaptas el proyecto, agradecemos crédito al autor.*
 
+<a href="https://buymeacoffee.com/joseparedes" target="_blank">
+  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="200"/>
+</a>
+
 ---
 
 </div>
